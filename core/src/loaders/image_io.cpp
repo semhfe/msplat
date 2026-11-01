@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
 
@@ -176,11 +177,56 @@ Image resizeArea(const Image &src, int dstW, int dstH) {
     return resizeAreaImpl(src.width, src.height, [d](size_t i, int c) { return d[i * 3 + c]; }, dstW, dstH);
 }
 
+// K5 (MSPLAT_IMAGE_AREA_FAST=1): resizeAreaImpl for an exact integer scale (W = kx*dstW, H = ky*dstH).
+// Then every box weight in resizeAreaImpl is exactly 1, so it computes sum = ((v0 + v1) + ...) over the
+// kx*ky source pixels in row-major order and writes sum * (1 / totalArea) with totalArea = kx*ky;
+// this does the same operations in the same order without the weights, and reads v = b / 255.0f
+// from a table holding exactly those floats. Only for W, H <= 2^24, where every coordinate in
+// resizeAreaImpl is an exact float (Codex C4). Returns false (caller keeps resizeAreaImpl) otherwise.
+static bool resizeAreaIntegerRGBX(int W, int H, const uint8_t *s, int dstW, int dstH, Image &dst) {
+    if (W <= 0 || H <= 0 || W > (1 << 24) || H > (1 << 24)) return false;
+    if (dstW <= 0 || dstH <= 0 || W % dstW != 0 || H % dstH != 0) return false;
+    const int kx = W / dstW, ky = H / dstH;
+    float lut[256];
+    for (int b = 0; b < 256; b++) lut[b] = b / 255.0f;
+    float totalArea = 0;
+    for (int i = 0; i < kx * ky; i++) totalArea += 1.0f;
+    const float inv = 1.0f / totalArea;
+    dst.width = dstW;
+    dst.height = dstH;
+    dst.data.resize((size_t)dstW * dstH * 3, 0.0f);
+    for (int dy = 0; dy < dstH; dy++)
+        for (int dx = 0; dx < dstW; dx++) {
+            float s0 = 0, s1 = 0, s2 = 0;
+            for (int iy = dy * ky; iy < dy * ky + ky; iy++) {
+                const uint8_t *p = s + ((size_t)iy * W + (size_t)dx * kx) * 4;
+                for (int ix = 0; ix < kx; ix++, p += 4) {
+                    s0 += lut[p[0]];
+                    s1 += lut[p[1]];
+                    s2 += lut[p[2]];
+                }
+            }
+            float *out = &dst.data[((size_t)dy * dstW + dx) * 3];
+            out[0] = s0 * inv;
+            out[1] = s1 * inv;
+            out[2] = s2 * inv;
+        }
+    return true;
+}
+
+static bool areaFast() {
+    static const bool v = [] { const char *e = std::getenv("MSPLAT_IMAGE_AREA_FAST"); return e && e[0] == '1'; }();
+    return v;
+}
+
 // resizeArea(imreadRGB(path), int(w/d), int(h/d)) without the full-resolution float image:
 // each pixel is converted (rgba / 255.0f, as imreadRGB does) where the box filter reads it.
 Image imreadRGBArea(const std::string &path, float downscale, int &srcW, int &srcH) {
     std::vector<uint8_t> rgba = decodeRGBX(path, srcW, srcH);
     const uint8_t *s = rgba.data();
+    Image fast;
+    if (areaFast() && resizeAreaIntegerRGBX(srcW, srcH, s, (int)(srcW / downscale), (int)(srcH / downscale), fast))
+        return fast;
     return resizeAreaImpl(srcW, srcH, [s](size_t i, int c) { return s[i * 4 + c] / 255.0f; },
                           (int)(srcW / downscale), (int)(srcH / downscale));
 }
