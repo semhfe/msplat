@@ -96,6 +96,8 @@ add_library(msplat_core STATIC
     core/src/loaders/image_io.cpp
     core/src/loaders/save_gaussians.cpp
     core/src/ssim.cpp
+    core/src/kgs_contract.cpp
+    core/src/kgs_avatar.cpp
 )
 target_include_directories(msplat_core PUBLIC
     ${CMAKE_SOURCE_DIR}/core/include
@@ -125,6 +127,10 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     )
     target_compile_definitions(msplat PRIVATE USE_MPS)
     install(TARGETS msplat DESTINATION bin)
+
+    # KineticGS avatar tool (canonical Gaussians + LBS); separate from the 3DGS CLI
+    add_executable(kgs-avatar cli/kgs_avatar.mm)
+    target_link_libraries(kgs-avatar PRIVATE msplat_core CLI11::CLI11 pthread)
 endif()
 
 # --- Python bindings (optional, enabled when building via scikit-build-core) ---

@@ -1,0 +1,4 @@
+smoke_kgs-msplat-avatar.log:   PSNR:  23.9793  SSIM:  0.8181  L1:  0.0386  Gaussians: 179578
+smoke_kgs-msplat-avatar_2.log:   PSNR:  23.9576  SSIM:  0.8175  L1:  0.0387  Gaussians: 179578
+smoke_kgs_base.log:   PSNR:  24.0971  SSIM:  0.8192  L1:  0.0381  Gaussians: 179578
+smoke_kgs_base_2.log:   PSNR:  23.9334  SSIM:  0.8173  L1:  0.0389  Gaussians: 179578

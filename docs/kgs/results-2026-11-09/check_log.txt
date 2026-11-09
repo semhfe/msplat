@@ -1,0 +1,42 @@
+  lbs_grad_relerr_quats_raw          1.393e-05 (<= 0.002) PASS
+  lbs_grad_relerr_bones              1.834e-07 (<= 0.002) PASS
+[check] full pipeline gradients (finite differences through the GPU renderer)
+  pipeline_smooth_visible_gaussians  24 (>= 24) PASS
+  pipeline_smooth_grad_cos_means     0.994 (>= 0.99) PASS
+  pipeline_smooth_grad_norm_ratio_means 0.03961 (preset <= 0.05, not gating) pass
+  pipeline_smooth_grad_cos_log_scales 0.9998 (>= 0.99) PASS
+  pipeline_smooth_grad_norm_ratio_log_scales 0.04728 (preset <= 0.05, not gating) pass
+  pipeline_smooth_grad_cos_quats_raw 0.9991 (>= 0.99) PASS
+  pipeline_smooth_grad_norm_ratio_quats_raw 0.05468 (preset <= 0.05, not gating) over
+  pipeline_smooth_grad_cos_f_dc      1 (>= 0.99) PASS
+  pipeline_smooth_grad_norm_ratio_f_dc 1.319e-06 (preset <= 0.05, not gating) pass
+  pipeline_smooth_grad_cos_f_rest    1 (>= 0.99) PASS
+  pipeline_smooth_grad_norm_ratio_f_rest 1.137e-06 (preset <= 0.05, not gating) pass
+  pipeline_smooth_grad_cos_opacity   1 (>= 0.99) PASS
+  pipeline_smooth_grad_norm_ratio_opacity 0.0001157 (preset <= 0.05, not gating) pass
+[check] (diagnostic, not gating) random per-pixel weights, low opacity
+  pipeline_random_visible_gaussians  24 (>= 24) PASS
+  pipeline_random_grad_cos_means     0.9832 (>= 0.99) FAIL
+  pipeline_random_grad_norm_ratio_means 0.08764 (preset <= 0.05, not gating) over
+  pipeline_random_grad_cos_log_scales 0.8392 (>= 0.99) FAIL
+  pipeline_random_grad_norm_ratio_log_scales 0.1303 (preset <= 0.05, not gating) over
+  pipeline_random_grad_cos_quats_raw 0.942 (>= 0.99) FAIL
+  pipeline_random_grad_norm_ratio_quats_raw 0.2354 (preset <= 0.05, not gating) over
+  pipeline_random_grad_cos_f_dc      1 (>= 0.99) PASS
+  pipeline_random_grad_norm_ratio_f_dc 3.393e-06 (preset <= 0.05, not gating) pass
+  pipeline_random_grad_cos_f_rest    1 (>= 0.99) PASS
+  pipeline_random_grad_norm_ratio_f_rest 1.744e-06 (preset <= 0.05, not gating) pass
+  pipeline_random_grad_cos_opacity   0.9961 (>= 0.99) PASS
+  pipeline_random_grad_norm_ratio_opacity 0.1158 (preset <= 0.05, not gating) over
+[check] kgs backward vs production backward (identity bones)
+  prod_equiv_relerr_means            2.315e-07 (<= 0.0001) PASS
+  prod_equiv_relerr_log_scales       1.995e-07 (<= 0.0001) PASS
+  prod_equiv_relerr_quats            4.556e-07 (<= 0.0001) PASS
+  prod_equiv_relerr_opacity          1.4e-07 (<= 0.0001) PASS
+[check] kgs render vs CPU-posed production render
+  cross_render_covered_pixels        3464 (>= 1e+03) PASS
+  cross_render_rgb_max_abs           3.129e-06 (<= 0.002) PASS
+  cross_render_alpha_max_abs         5.186e-06 (<= 0.002) PASS
+  cross_render_depth_max_abs_m       1.669e-06 (<= 0.002) PASS
+  rest_pose_bone_identity_err        5.551e-17 (<= 1e-06) PASS
+[check] ALL PASS

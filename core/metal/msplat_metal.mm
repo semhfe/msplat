@@ -180,6 +180,11 @@ struct MetalContext {
     id<MTLComputePipelineState> sgld_noise_kernel_cpso;
     id<MTLComputePipelineState> mcmc_regularization_kernel_cpso;
     id<MTLComputePipelineState> mcmc_reg_grad_kernel_cpso;
+    // KineticGS avatar kernels (kgs_*)
+    id<MTLComputePipelineState> kgs_lbs_forward_kernel_cpso;
+    id<MTLComputePipelineState> kgs_lbs_backward_kernel_cpso;
+    id<MTLComputePipelineState> kgs_project_cov_forward_kernel_cpso;
+    id<MTLComputePipelineState> kgs_project_cov_backward_kernel_cpso;
 };
 
 // Explicit metallib path (set by Swift/Python wrappers before first use)
@@ -327,6 +332,10 @@ MetalContext* init_msplat_metal_context() {
     ctx->sgld_noise_kernel_cpso                   = load(@"sgld_noise_kernel");
     ctx->mcmc_regularization_kernel_cpso          = load(@"mcmc_regularization_kernel");
     ctx->mcmc_reg_grad_kernel_cpso                = load(@"mcmc_reg_grad_kernel");
+    ctx->kgs_lbs_forward_kernel_cpso              = load(@"kgs_lbs_forward_kernel");
+    ctx->kgs_lbs_backward_kernel_cpso             = load(@"kgs_lbs_backward_kernel");
+    ctx->kgs_project_cov_forward_kernel_cpso      = load(@"kgs_project_cov_forward_kernel");
+    ctx->kgs_project_cov_backward_kernel_cpso     = load(@"kgs_project_cov_backward_kernel");
 
     // Device + engine provenance. Emitted once per run so every workspace log
     // records which GPU family and per-PSO thread limits produced the result
@@ -1811,3 +1820,262 @@ void msplat_mcmc_regularization(
     });
 }
 
+
+
+// ============================================================================
+// KineticGS avatar path (see kgs_avatar_metal.h). Each call encodes into the
+// shared current command buffer and does not commit; msplat_gpu_sync() flushes.
+// Uses the legacy (non-fixed) intersection buffers of g_tcache for forward.
+// ============================================================================
+#include "kgs_avatar_metal.h"
+
+static void kgs_dispatch1d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso, uint32_t n) {
+    NSUInteger tpg = MIN(pso.maxTotalThreadsPerThreadgroup, (NSUInteger)std::max<uint32_t>(n, 1));
+    [enc dispatchThreads:MTLSizeMake(std::max<uint32_t>(n, 1), 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+}
+
+template <typename F>
+static void kgs_encode(F &&f) {
+    MetalContext *ctx = get_global_context();
+    id<MTLCommandBuffer> cb = ctx->getCommandBuffer();
+    dispatch_sync(ctx->d_queue, ^() {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        f(ctx, enc);
+        [enc endEncoding];
+    });
+}
+
+void kgs_fill_zero(MTensor &t) {
+    MetalContext *ctx = get_global_context();
+    id<MTLCommandBuffer> cb = ctx->getCommandBuffer();
+    dispatch_sync(ctx->d_queue, ^() {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:t.buffer() range:NSMakeRange(0, t.nbytes()) value:0];
+        [blit endEncoding];
+    });
+}
+
+void kgs_lbs_forward(int num_points, MTensor &means, MTensor &scales, MTensor &quats,
+                     MTensor &skin_idx, MTensor &skin_w, MTensor &bones,
+                     MTensor &means_out, MTensor &cov_out) {
+    uint32_t n = (uint32_t)num_points;
+    kgs_encode([&](MetalContext *ctx, id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:ctx->kgs_lbs_forward_kernel_cpso];
+        ENC_SCALAR(enc, n, 0);
+        ENC_BUF(enc, means, 1); ENC_BUF(enc, scales, 2); ENC_BUF(enc, quats, 3);
+        ENC_BUF(enc, skin_idx, 4); ENC_BUF(enc, skin_w, 5); ENC_BUF(enc, bones, 6);
+        ENC_BUF(enc, means_out, 7); ENC_BUF(enc, cov_out, 8);
+        kgs_dispatch1d(enc, ctx->kgs_lbs_forward_kernel_cpso, n);
+    });
+}
+
+void kgs_lbs_backward(int num_points, MTensor &means, MTensor &scales, MTensor &quats,
+                      MTensor &skin_idx, MTensor &skin_w, MTensor &bones,
+                      MTensor &v_means_posed, MTensor &v_cov_posed,
+                      MTensor &v_means, MTensor &v_scales, MTensor &v_quats,
+                      MTensor *v_bones) {
+    uint32_t n = (uint32_t)num_points;
+    uint32_t bone_grads = v_bones ? 1u : 0u;
+    kgs_encode([&](MetalContext *ctx, id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:ctx->kgs_lbs_backward_kernel_cpso];
+        ENC_SCALAR(enc, n, 0);
+        ENC_BUF(enc, means, 1); ENC_BUF(enc, scales, 2); ENC_BUF(enc, quats, 3);
+        ENC_BUF(enc, skin_idx, 4); ENC_BUF(enc, skin_w, 5); ENC_BUF(enc, bones, 6);
+        ENC_BUF(enc, v_means_posed, 7); ENC_BUF(enc, v_cov_posed, 8);
+        ENC_BUF(enc, v_means, 9); ENC_BUF(enc, v_scales, 10); ENC_BUF(enc, v_quats, 11);
+        if (v_bones) { ENC_BUF(enc, (*v_bones), 12); } else { ENC_BUF(enc, v_means, 12); }
+        ENC_SCALAR(enc, bone_grads, 13);
+        kgs_dispatch1d(enc, ctx->kgs_lbs_backward_kernel_cpso, n);
+    });
+}
+
+MTensor &kgs_avatar_forward(const KgsView &v, int color_mode, int num_points,
+                            MTensor &means_posed, MTensor &cov_posed, MTensor &opacities,
+                            MTensor &features_dc, MTensor &features_rest,
+                            unsigned degree, unsigned degrees_to_use,
+                            MTensor &background, float depth_scale) {
+    MetalContext *ctx = get_global_context();
+    if (g_tcache.key_slots > 0) {
+        fprintf(stderr, "kgs: fixed intersection buffers are not supported on the avatar path\n");
+        std::exit(3);
+    }
+    const unsigned W = (unsigned)v.width, H = (unsigned)v.height;
+    const uint32_t tbx = (W + 15) / 16, tby = (H + 15) / 16;
+    const int num_tiles = (int)(tbx * tby);
+    int64_t capacity = (int64_t)num_points * g_tcache.capacity_multiplier;
+    g_tcache.ensure_forward(num_points, capacity, capacity, H, W, num_tiles, ctx->device);
+    if (num_tiles < 400) {
+        // The chunked (K > 1) rasterizer is not wired on this path.
+        fprintf(stderr, "kgs: image too small for the monolithic rasterizer (%d tiles < 400)\n", num_tiles);
+        std::exit(3);
+    }
+    g_tcache.current_K_max = 1;
+    std::array<uint32_t, 4> tb = {tbx, tby, 1, 0xDEAD};
+    std::array<float, 4> intr = {v.fx, v.fy, v.cx, v.cy};
+    std::array<uint32_t, 2> isz = {W, H};
+    std::array<float, 4> cam = {v.cam_pos[0], v.cam_pos[1], v.cam_pos[2], 0.f};
+    std::array<uint32_t, 4> isz3 = {W, H, 1, 0xDEAD};
+    std::array<int32_t, 2> blk = {RAST_BLOCK_X, RAST_BLOCK_Y};
+    uint32_t mode = (uint32_t)color_mode, channels = 3, np = (uint32_t)num_points;
+    float clip = 0.01f;
+    MTensor &viewmat = const_cast<MTensor &>(v.viewmat), &projmat = const_cast<MTensor &>(v.projmat);
+
+    id<MTLCommandBuffer> cb = ctx->getCommandBuffer();
+    dispatch_sync(ctx->d_queue, ^() {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:g_tcache.tile_counts.buffer() range:NSMakeRange(0, g_tcache.tile_counts.nbytes()) value:0];
+        [blit fillBuffer:g_tcache.tile_write_counters.buffer() range:NSMakeRange(0, g_tcache.tile_write_counters.nbytes()) value:0];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->kgs_project_cov_forward_kernel_cpso];
+        ENC_SCALAR(enc, np, 0);
+        ENC_BUF(enc, means_posed, 1); ENC_BUF(enc, cov_posed, 2);
+        ENC_BUF(enc, viewmat, 3); ENC_BUF(enc, projmat, 4);
+        [enc setBytes:intr.data() length:sizeof(intr) atIndex:5];
+        [enc setBytes:isz.data() length:sizeof(isz) atIndex:6];
+        [enc setBytes:tb.data() length:sizeof(tb) atIndex:7];
+        ENC_SCALAR(enc, clip, 8);
+        ENC_BUF(enc, g_tcache.xys, 9); ENC_BUF(enc, g_tcache.depths, 10);
+        ENC_BUF(enc, g_tcache.radii_out, 11); ENC_BUF(enc, g_tcache.conics, 12);
+        ENC_BUF(enc, g_tcache.num_tiles_hit, 13);
+        ENC_SCALAR(enc, degree, 14); ENC_SCALAR(enc, degrees_to_use, 15);
+        [enc setBytes:cam.data() length:sizeof(cam) atIndex:16];
+        ENC_BUF(enc, features_dc, 17); ENC_BUF(enc, features_rest, 18);
+        ENC_BUF(enc, g_tcache.colors, 19); ENC_BUF(enc, g_tcache.aabb, 20);
+        ENC_SCALAR(enc, mode, 21); ENC_SCALAR(enc, depth_scale, 22);
+        kgs_dispatch1d(enc, ctx->kgs_project_cov_forward_kernel_cpso, np);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        encode_count_isect(ctx, enc, np, tb);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        encode_build_isect(ctx, enc, np, (uint32_t)num_tiles, tb, opacities, 0, (uint32_t)num_tiles);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        uint32_t tile_range[2] = {0, (uint32_t)num_tiles};
+        [enc setComputePipelineState:ctx->nd_rasterize_forward_kernel_cpso];
+        [enc setBytes:tb.data() length:sizeof(tb) atIndex:0];
+        [enc setBytes:isz3.data() length:sizeof(isz3) atIndex:1];
+        ENC_SCALAR(enc, channels, 2); ENC_BUF(enc, g_tcache.tile_bins, 3);
+        ENC_BUF(enc, g_tcache.packed_xy_opac, 4); ENC_BUF(enc, g_tcache.packed_conic, 5);
+        ENC_BUF(enc, g_tcache.packed_rgb, 6);
+        ENC_BUF(enc, g_tcache.final_Ts, 7); ENC_BUF(enc, g_tcache.final_idx, 8);
+        ENC_BUF(enc, g_tcache.out_img, 9); ENC_BUF(enc, background, 10);
+        [enc setBytes:blk.data() length:sizeof(blk) atIndex:11];
+        [enc setBytes:tile_range length:sizeof(tile_range) atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake((W + RAST_BLOCK_X - 1) / RAST_BLOCK_X, (H + RAST_BLOCK_Y - 1) / RAST_BLOCK_Y, 1)
+            threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
+        [enc endEncoding];
+    });
+    return g_tcache.out_img;
+}
+
+MTensor &kgs_last_radii() { return g_tcache.radii_out; }
+MTensor &kgs_last_final_Ts() { return g_tcache.final_Ts; }
+MTensor &kgs_loss_sum() { return g_tcache.loss_sum; }
+MTensor &kgs_rgb_v_rendered() { return g_tcache.v_rendered; }
+
+void kgs_rgb_loss(MTensor &gt, MTensor &mask, int has_mask, float ssim_weight, float inv_n) {
+    const unsigned W = (unsigned)g_tcache.img_width, H = (unsigned)g_tcache.img_height;
+    std::array<uint32_t, 2> isz = {W, H};
+    MTensor &out_img = g_tcache.out_img;
+    MetalContext *ctx = get_global_context();
+    id<MTLCommandBuffer> cb = ctx->getCommandBuffer();
+    dispatch_sync(ctx->d_queue, ^() {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:g_tcache.loss_sum.buffer() range:NSMakeRange(0, g_tcache.loss_sum.nbytes()) value:0];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize tgs = MTLSizeMake((W + 15) / 16, (H + 15) / 16, 1);
+        [enc setComputePipelineState:ctx->ssim_h_fwd_kernel_cpso];
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1);
+        [enc setBytes:isz.data() length:sizeof(isz) atIndex:2];
+        ENC_BUF(enc, g_tcache.ssim_h_buf, 3);
+        [enc dispatchThreadgroups:tgs threadsPerThreadgroup:tg];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:ctx->ssim_fused_v_fwd_h_bwd_kernel_cpso];
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1); ENC_BUF(enc, g_tcache.ssim_h_buf, 2);
+        [enc setBytes:isz.data() length:sizeof(isz) atIndex:3];
+        ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, inv_n, 5);
+        ENC_BUF(enc, g_tcache.loss_intermediates, 6); ENC_BUF(enc, g_tcache.loss_sum, 7);
+        ENC_BUF(enc, g_tcache.grad_nan_counts, 8);
+        ENC_BUF(enc, mask, 9); ENC_SCALAR(enc, has_mask, 10);
+        [enc dispatchThreadgroups:tgs threadsPerThreadgroup:tg];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:ctx->ssim_v_bwd_kernel_cpso];
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1); ENC_BUF(enc, g_tcache.loss_intermediates, 2);
+        [enc setBytes:isz.data() length:sizeof(isz) atIndex:3];
+        ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, inv_n, 5);
+        ENC_BUF(enc, g_tcache.v_rendered, 6); ENC_BUF(enc, g_tcache.grad_nan_counts, 7);
+        ENC_BUF(enc, mask, 8); ENC_SCALAR(enc, has_mask, 9);
+        [enc dispatchThreadgroups:tgs threadsPerThreadgroup:tg];
+        [enc endEncoding];
+    });
+}
+
+void kgs_raster_backward(MTensor &background, MTensor &v_rendered,
+                         MTensor &v_xy, MTensor &v_conic, MTensor &v_colors, MTensor &v_opacity) {
+    const unsigned W = (unsigned)g_tcache.img_width, H = (unsigned)g_tcache.img_height;
+    std::array<uint32_t, 4> rtb = {(W + 15u) / 16u, (H + 15u) / 16u, 1, 0xDEAD};
+    std::array<uint32_t, 2> isz = {W, H};
+    uint32_t tile_range[2] = {0, rtb[0] * rtb[1]};
+    kgs_encode([&](MetalContext *ctx, id<MTLComputeCommandEncoder> enc) {
+        [enc setBytes:tile_range length:sizeof(tile_range) atIndex:15];
+        [enc setComputePipelineState:ctx->rasterize_backward_kernel_cpso];
+        [enc setBytes:rtb.data() length:sizeof(rtb) atIndex:0];
+        [enc setBytes:isz.data() length:sizeof(isz) atIndex:1];
+        ENC_BUF(enc, g_tcache.gaussian_ids, 2); ENC_BUF(enc, g_tcache.tile_bins, 3);
+        ENC_BUF(enc, g_tcache.packed_xy_opac, 4); ENC_BUF(enc, g_tcache.packed_conic, 5);
+        ENC_BUF(enc, g_tcache.packed_rgb, 6);
+        ENC_BUF(enc, background, 7); ENC_BUF(enc, g_tcache.final_Ts, 8);
+        ENC_BUF(enc, g_tcache.final_idx, 9); ENC_BUF(enc, v_rendered, 10);
+        ENC_BUF(enc, v_xy, 11); ENC_BUF(enc, v_conic, 12);
+        ENC_BUF(enc, v_colors, 13); ENC_BUF(enc, v_opacity, 14);
+        [enc dispatchThreadgroups:MTLSizeMake((W + RAST_BLOCK_X - 1) / RAST_BLOCK_X, (H + RAST_BLOCK_Y - 1) / RAST_BLOCK_Y, 1)
+            threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
+    });
+}
+
+void kgs_project_backward(const KgsView &v, int num_points, MTensor &means_posed, MTensor &cov_posed,
+                          unsigned degree, unsigned degrees_to_use,
+                          MTensor &v_xy, MTensor &v_conic, MTensor &v_colors_rgb, MTensor &v_colors_aux,
+                          float depth_scale,
+                          MTensor &v_means_posed, MTensor &v_cov_posed,
+                          MTensor &v_features_dc, MTensor &v_features_rest) {
+    std::array<float, 4> intr = {v.fx, v.fy, v.cx, v.cy};
+    std::array<uint32_t, 2> isz = {(uint32_t)v.width, (uint32_t)v.height};
+    std::array<float, 4> cam = {v.cam_pos[0], v.cam_pos[1], v.cam_pos[2], 0.f};
+    int np = num_points;
+    MTensor &viewmat = const_cast<MTensor &>(v.viewmat), &projmat = const_cast<MTensor &>(v.projmat);
+    kgs_encode([&](MetalContext *ctx, id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:ctx->kgs_project_cov_backward_kernel_cpso];
+        ENC_SCALAR(enc, np, 0);
+        ENC_BUF(enc, means_posed, 1); ENC_BUF(enc, cov_posed, 2);
+        ENC_BUF(enc, viewmat, 3); ENC_BUF(enc, projmat, 4);
+        [enc setBytes:intr.data() length:sizeof(intr) atIndex:5];
+        [enc setBytes:isz.data() length:sizeof(isz) atIndex:6];
+        ENC_BUF(enc, g_tcache.radii_out, 7); ENC_BUF(enc, g_tcache.conics, 8);
+        ENC_BUF(enc, v_xy, 9); ENC_BUF(enc, v_conic, 10);
+        ENC_SCALAR(enc, degree, 11); ENC_SCALAR(enc, degrees_to_use, 12);
+        [enc setBytes:cam.data() length:sizeof(cam) atIndex:13];
+        ENC_BUF(enc, v_colors_rgb, 14); ENC_BUF(enc, v_colors_aux, 15);
+        ENC_SCALAR(enc, depth_scale, 16);
+        ENC_BUF(enc, v_means_posed, 17); ENC_BUF(enc, v_cov_posed, 18);
+        ENC_BUF(enc, v_features_dc, 19); ENC_BUF(enc, v_features_rest, 20);
+        kgs_dispatch1d(enc, ctx->kgs_project_cov_backward_kernel_cpso, (uint32_t)np);
+    });
+}
+
+void kgs_adam(MTensor &param, MTensor &grad, MTensor &exp_avg, MTensor &exp_avg_sq,
+              float step_size, float bc2_sqrt, float beta1, float beta2, float eps, uint32_t group_idx) {
+    uint32_t n = (uint32_t)param.numel();
+    if (n == 0) return;
+    if (!g_tcache.grad_nan_counts.defined())
+        g_tcache.grad_nan_counts = mtensor_zeros(get_global_context()->device, {16}, DType::Int32);
+    kgs_encode([&](MetalContext *ctx, id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:ctx->fused_adam_kernel_cpso];
+        ENC_BUF(enc, param, 0); ENC_BUF(enc, grad, 1); ENC_BUF(enc, exp_avg, 2); ENC_BUF(enc, exp_avg_sq, 3);
+        ENC_SCALAR(enc, step_size, 4); ENC_SCALAR(enc, beta1, 5); ENC_SCALAR(enc, beta2, 6);
+        ENC_SCALAR(enc, bc2_sqrt, 7); ENC_SCALAR(enc, eps, 8); ENC_SCALAR(enc, n, 9);
+        ENC_BUF(enc, g_tcache.grad_nan_counts, 10); ENC_SCALAR(enc, group_idx, 11);
+        kgs_dispatch1d(enc, ctx->fused_adam_kernel_cpso, n);
+    });
+}

@@ -4055,3 +4055,300 @@ kernel void mcmc_regularization_kernel(
     }
 }
 
+
+// ============================================================================
+// KineticGS avatar path (kgs_*): canonical Gaussians + linear blend skinning.
+// Separate kernels; the static 3DGS path above is untouched.
+// Bones: [J, 12] row-major 3x4 matrices M_j = G_j(t) * B_j (contract §8).
+// Skin: 4 (index, weight) slots per Gaussian; unused slots have weight 0.
+// cov6 layout everywhere: (xx, xy, xz, yy, yz, zz). Gradients w.r.t. cov6 use
+// the msplat convention: off-diagonal entries carry dL/dS_ij + dL/dS_ji.
+// ============================================================================
+
+inline void kgs_blend(uint idx, constant int* skin_idx, constant float* skin_w,
+                      constant float* bones, thread float3x3 &A, thread float3 &b) {
+    A = float3x3(0.f);
+    b = float3(0.f);
+    for (uint k = 0; k < 4; ++k) {
+        float w = skin_w[4 * idx + k];
+        if (w == 0.f) continue;
+        constant float* m = bones + 12 * skin_idx[4 * idx + k];
+        // Metal float3x3 is column-major: columns are (m0,m4,m8), (m1,m5,m9), (m2,m6,m10)
+        A += w * float3x3(float3(m[0], m[4], m[8]), float3(m[1], m[5], m[9]), float3(m[2], m[6], m[10]));
+        b += w * float3(m[3], m[7], m[11]);
+    }
+}
+
+inline float3x3 kgs_cov6_to_mat(thread const float* c) {
+    return float3x3(float3(c[0], c[1], c[2]), float3(c[1], c[3], c[4]), float3(c[2], c[4], c[5]));
+}
+
+kernel void kgs_lbs_forward_kernel(
+    constant uint& num_points,
+    constant float* means,      // [N,3] canonical
+    constant float* scales,     // [N,3] log scale
+    constant float* quats,      // [N,4] (w,x,y,z), unnormalized
+    constant int* skin_idx,     // [N,4]
+    constant float* skin_w,     // [N,4]
+    constant float* bones,      // [J,12]
+    device float* means_out,    // [N,3] posed
+    device float* cov_out,      // [N,6] posed
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= num_points) return;
+    float3x3 A; float3 b;
+    kgs_blend(idx, skin_idx, skin_w, bones, A, b);
+    float3 mu = read_packed_float3(means, idx);
+    write_packed_float3(means_out, idx, A * mu + b);
+    float c[6];
+    scale_rot_to_cov3d(exp_scale_clamped(read_packed_float3(scales, idx)), 1.f, read_packed_float4(quats, idx), c);
+    float3x3 Vp = A * kgs_cov6_to_mat(c) * transpose(A);
+    cov_out[6 * idx + 0] = Vp[0][0];
+    cov_out[6 * idx + 1] = Vp[1][0];
+    cov_out[6 * idx + 2] = Vp[2][0];
+    cov_out[6 * idx + 3] = Vp[1][1];
+    cov_out[6 * idx + 4] = Vp[2][1];
+    cov_out[6 * idx + 5] = Vp[2][2];
+}
+
+kernel void kgs_lbs_backward_kernel(
+    constant uint& num_points,
+    constant float* means,
+    constant float* scales,
+    constant float* quats,
+    constant int* skin_idx,
+    constant float* skin_w,
+    constant float* bones,
+    constant float* v_means_posed,  // [N,3]
+    constant float* v_cov_posed,    // [N,6] msplat off-diagonal convention
+    device float* v_means,          // [N,3] canonical
+    device float* v_scales,         // [N,3] w.r.t. log scale
+    device float* v_quats,          // [N,4] w.r.t. raw (unnormalized) quaternion
+    device atomic_float* v_bones,   // [J,12], accumulated; only when bone_grads != 0
+    constant uint& bone_grads,
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= num_points) return;
+    float3x3 A; float3 b;
+    kgs_blend(idx, skin_idx, skin_w, bones, A, b);
+    float3 mu = read_packed_float3(means, idx);
+    float3 log_s = read_packed_float3(scales, idx);
+    float3 s = exp_scale_clamped(log_s);
+    float4 q = read_packed_float4(quats, idx);
+
+    float3 vmp = read_packed_float3(v_means_posed, idx);
+    float g[6];
+    for (int k = 0; k < 6; ++k) g[k] = v_cov_posed[6 * idx + k];
+    if (!(finite_bits3(vmp) && finite_bits3(float3(g[0], g[1], g[2])) && finite_bits3(float3(g[3], g[4], g[5])))) {
+        write_packed_float3(v_means, idx, float3(0.f));
+        write_packed_float3(v_scales, idx, float3(0.f));
+        write_packed_float4(v_quats, idx, float4(0.f));
+        return;
+    }
+    // G: symmetric matrix with dL = <G, dS'> for symmetric dS'
+    float3x3 G = float3x3(float3(g[0], 0.5f * g[1], 0.5f * g[2]),
+                          float3(0.5f * g[1], g[3], 0.5f * g[4]),
+                          float3(0.5f * g[2], 0.5f * g[4], g[5]));
+
+    write_packed_float3(v_means, idx, transpose(A) * vmp);
+
+    float3x3 Gc = transpose(A) * G * A;   // dL/dS (canonical), symmetric
+    float vc[6] = {Gc[0][0], 2.f * Gc[1][0], 2.f * Gc[2][0], Gc[1][1], 2.f * Gc[2][1], Gc[2][2]};
+    scale_rot_to_cov3d_vjp(s, 1.f, q, vc, &(v_scales[3 * idx]), &(v_quats[4 * idx]));
+    // d/d(log s) = d/ds * s  (the clamp in exp_scale_clamped is treated as identity)
+    v_scales[3 * idx + 0] *= s.x;
+    v_scales[3 * idx + 1] *= s.y;
+    v_scales[3 * idx + 2] *= s.z;
+    // scale_rot_to_cov3d_vjp differentiates w.r.t. the normalized quaternion q̂;
+    // chain through q̂ = q/|q|: dL/dq = (I − q̂ q̂ᵀ) dL/dq̂ / |q|
+    float qn2 = max(dot(q, q), 1e-8f);
+    float rq = rsqrt(qn2);
+    float4 qh = q * rq;
+    float4 gq = float4(v_quats[4 * idx], v_quats[4 * idx + 1], v_quats[4 * idx + 2], v_quats[4 * idx + 3]);
+    write_packed_float4(v_quats, idx, (gq - dot(gq, qh) * qh) * rq);
+
+    if (bone_grads == 0) return;
+    float c[6];
+    scale_rot_to_cov3d(s, 1.f, q, c);
+    float3x3 V = kgs_cov6_to_mat(c);
+    // dL/dA = v_mu' muᵀ + 2 G A V ; dL/db = v_mu'
+    float3x3 vA = float3x3(vmp * mu.x, vmp * mu.y, vmp * mu.z) + 2.f * (G * A * V);
+    for (uint k = 0; k < 4; ++k) {
+        float w = skin_w[4 * idx + k];
+        if (w == 0.f) continue;
+        device atomic_float* vb = v_bones + 12 * skin_idx[4 * idx + k];
+        for (int r = 0; r < 3; ++r) {
+            atomic_fetch_add_explicit(vb + 4 * r + 0, w * vA[0][r], memory_order_relaxed);
+            atomic_fetch_add_explicit(vb + 4 * r + 1, w * vA[1][r], memory_order_relaxed);
+            atomic_fetch_add_explicit(vb + 4 * r + 2, w * vA[2][r], memory_order_relaxed);
+            atomic_fetch_add_explicit(vb + 4 * r + 3, w * vmp[r], memory_order_relaxed);
+        }
+    }
+}
+
+// Projection with a precomputed world covariance. color_mode 0: SH colors (raw,
+// the rasterizer adds 0.5 and clamps). color_mode 1: auxiliary pass, raw colors
+// chosen so the rasterized pixel is (sum w z / depth_scale, alpha, 0) with a
+// zero background.
+kernel void kgs_project_cov_forward_kernel(
+    constant int& num_points,
+    constant float* means3d,     // [N,3] posed (world)
+    constant float* cov3d,       // [N,6] posed (world)
+    constant float* viewmat,
+    constant float* projmat,
+    constant float4& intrins,
+    constant uint2& img_size,
+    constant uint3& tile_bounds,
+    constant float& clip_thresh,
+    device float* xys,
+    device float* depths,
+    device int* radii,
+    device float* conics,
+    device int32_t* num_tiles_hit,
+    constant uint& degree,
+    constant uint& degrees_to_use,
+    constant float3& cam_pos,
+    constant float* features_dc,
+    constant float* features_rest,
+    device float* colors,
+    device float* aabb,
+    constant uint& color_mode,
+    constant float& depth_scale,
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= (uint)num_points) return;
+    radii[idx] = 0;
+    num_tiles_hit[idx] = 0;
+
+    float3 p_world = read_packed_float3(means3d, idx);
+    float3 p_view;
+    if (clip_near_plane(p_world, viewmat, p_view, clip_thresh)) return;
+
+    float c[6];
+    for (int k = 0; k < 6; ++k) c[k] = cov3d[6 * idx + k];
+    float fx = intrins.x, fy = intrins.y, cx = intrins.z, cy = intrins.w;
+    float tan_fovx = 0.5f * img_size.x / fx;
+    float tan_fovy = 0.5f * img_size.y / fy;
+    float3 cov2d = project_cov3d_ewa(c, viewmat, fx, fy, tan_fovx, tan_fovy, p_view);
+
+    float3 conic;
+    float radius;
+    if (!compute_cov2d_bounds(cov2d, conic, radius)) return;
+
+    float2 center = project_pix(projmat, p_world, img_size, {cx, cy});
+    float aabb_x = ceil(3.0f * sqrt(cov2d.x));
+    float aabb_y = ceil(3.0f * sqrt(cov2d.z));
+    uint2 tile_min, tile_max;
+    get_tile_bbox(center, float2(aabb_x, aabb_y), (int3)tile_bounds, tile_min, tile_max);
+    int32_t tile_area = (tile_max.x - tile_min.x) * (tile_max.y - tile_min.y);
+    if (tile_area <= 0) return;
+
+    float3 rgb;
+    if (color_mode == 0) {
+        float3 viewdir = normalize(p_world - cam_pos);
+        uint num_bases = num_sh_bases(degree);
+        sh_coeffs_to_color(degrees_to_use, viewdir, &(features_dc[3 * idx]),
+                           &(features_rest[(num_bases - 1) * 3 * idx]), &(colors[3 * idx]));
+        rgb = read_packed_float3(colors, idx);
+    } else {
+        rgb = float3(p_view.z / depth_scale - 0.5f, 0.5f, -0.5f);
+        write_packed_float3(colors, idx, rgb);
+    }
+    if (!(finite_bits(center.x) && finite_bits(center.y) && finite_bits(p_view.z) &&
+          finite_bits(aabb_x) && finite_bits(aabb_y) && finite_bits3(conic) && finite_bits3(rgb))) {
+        return;  // culled for this step (radii stays 0)
+    }
+    write_packed_float3(conics, idx, conic);
+    num_tiles_hit[idx] = tile_area;
+    depths[idx] = p_view.z;
+    radii[idx] = (int)radius;
+    write_packed_float2(xys, idx, center);
+    aabb[idx * 2] = aabb_x;
+    aabb[idx * 2 + 1] = aabb_y;
+}
+
+// Backward of kgs_project_cov_forward_kernel. v_xy / v_conic hold the summed
+// rasterizer gradients of all passes of this step (geometry is identical across
+// passes). v_colors_rgb comes from the SH pass, v_colors_aux from the aux pass.
+// Writes (does not accumulate) v_means_posed, v_cov_posed, v_features_*; the
+// caller zero-fills them so culled Gaussians read 0.
+// Exact VJP of project_pix: pix = ndc2pix(h.xy / (h.w + 1e-6)), h = P [p; 1].
+// (project_pix_vjp above drops the h.w row, i.e. the depth dependence of the
+// projected centre; Codex 2026-11-09. The static path keeps its helper unchanged.)
+inline float3 kgs_project_pix_vjp(constant float *P, const float3 p, const uint2 img_size, const float2 v_xy) {
+    float4 h = transform_4x4(P, p);
+    float rw = 1.f / (h.w + 1e-6f);
+    float ax = 0.5f * img_size.x * v_xy.x, ay = 0.5f * img_size.y * v_xy.y;
+    float4 hb = float4(ax * rw, ay * rw, 0.f, -(ax * h.x + ay * h.y) * rw * rw);
+    return float3(P[0] * hb.x + P[4] * hb.y + P[8] * hb.z + P[12] * hb.w,
+                  P[1] * hb.x + P[5] * hb.y + P[9] * hb.z + P[13] * hb.w,
+                  P[2] * hb.x + P[6] * hb.y + P[10] * hb.z + P[14] * hb.w);
+}
+
+kernel void kgs_project_cov_backward_kernel(
+    constant int& num_points,
+    constant float* means3d,
+    constant float* cov3d,
+    constant float* viewmat,
+    constant float* projmat,
+    constant float4& intrins,
+    constant uint2& img_size,
+    constant int* radii,
+    constant float* conics,
+    constant float* v_xy,
+    constant float* v_conic,
+    constant uint& degree,
+    constant uint& degrees_to_use,
+    constant float3& cam_pos,
+    constant float* v_colors_rgb,
+    constant float* v_colors_aux,
+    constant float& depth_scale,
+    device float* v_means_posed,
+    device float* v_cov_posed,
+    device float* v_features_dc,
+    device float* v_features_rest,
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= (uint)num_points || radii[idx] <= 0) return;
+    float3 p_world = read_packed_float3(means3d, idx);
+    float fx = intrins.x, fy = intrins.y;
+
+    float3 vm = kgs_project_pix_vjp(projmat, p_world, img_size, read_packed_float2(v_xy, idx));
+    // aux pass: raw color x = z / depth_scale − 0.5, z = viewmat row 2 · p + t
+    float v_z = v_colors_aux[3 * idx] / depth_scale;
+    if (finite_bits(v_z)) vm += float3(viewmat[8], viewmat[9], viewmat[10]) * v_z;
+    write_packed_float3(v_means_posed, idx, vm);
+
+    float v_cov2d[3];
+    cov2d_to_conic_vjp(read_packed_float3(conics, idx), read_packed_float3(v_conic, idx), v_cov2d);
+    float c[6];
+    for (int k = 0; k < 6; ++k) c[k] = cov3d[6 * idx + k];
+    float tan_fovx = 0.5f * (float)img_size.x / fx;
+    float tan_fovy = 0.5f * (float)img_size.y / fy;
+    float3 p_view = transform_4x3(viewmat, p_world);
+    float vc[6];
+    project_cov3d_ewa_vjp(c, viewmat, fx, fy, tan_fovx, tan_fovy,
+                          float3(v_cov2d[0], v_cov2d[1], v_cov2d[2]),
+                          &(v_means_posed[3 * idx]), vc, p_view);
+    for (int k = 0; k < 6; ++k) v_cov_posed[6 * idx + k] = vc[k];
+
+    float3 vcol = read_packed_float3(v_colors_rgb, idx);
+    if (!finite_bits3(vcol)) return;
+    uint num_bases = num_sh_bases(degree);
+    uint rest = (num_bases - 1) * 3 * idx;
+    for (int ch = 0; ch < 3; ++ch) v_features_dc[3 * idx + ch] = SH_C0 * vcol[ch];
+    if (degrees_to_use < 1) return;
+    float3 d = normalize(p_world - cam_pos);
+    float x = d.x, y = d.y, z = d.z;
+    float xx = x * x, xy = x * y, xz = x * z, yy = y * y, yz = y * z, zz = z * z;
+    float basis[15] = {
+        -SH_C1 * y, SH_C1 * z, -SH_C1 * x,
+        SH_C2[0] * xy, SH_C2[1] * yz, SH_C2[2] * (2.f * zz - xx - yy), SH_C2[3] * xz, SH_C2[4] * (xx - yy),
+        SH_C3[0] * y * (3.f * xx - yy), SH_C3[1] * xy * z, SH_C3[2] * y * (4.f * zz - xx - yy),
+        SH_C3[3] * z * (2.f * zz - 3.f * xx - 3.f * yy), SH_C3[4] * x * (4.f * zz - xx - yy),
+        SH_C3[5] * z * (xx - yy), SH_C3[6] * x * (xx - 3.f * yy)};
+    uint nb = degrees_to_use >= 3 ? 15 : (degrees_to_use == 2 ? 8 : 3);
+    nb = min(nb, num_bases - 1);
+    for (uint bb = 0; bb < nb; ++bb)
+        for (int ch = 0; ch < 3; ++ch) v_features_rest[rest + bb * 3 + ch] = basis[bb] * vcol[ch];
+}
