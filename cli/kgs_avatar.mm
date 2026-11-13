@@ -1,7 +1,8 @@
-// kgs-avatar: KineticGS avatar tool (contract v1.1).
+// kgs-avatar: KineticGS avatar tool (contract v1.2).
 //   kgs-avatar toy   --out DIR                 toy take (§11): DIR/{avatar_gt,pose,views}
 //   kgs-avatar check [--out DIR]               gradient + cross-render checks (exit 1 on failure)
-//   kgs-avatar train --views DIR --pose DIR --out AVATAR_DIR [options]
+//   kgs-avatar train --views DIR --pose DIR --out AVATAR_DIR [--init-mesh NAME_mhr/body_mesh] [options]
+//   kgs-avatar render --avatar DIR --views DIR --pose DIR --out PREFIX --frames i,j,k [--repeat N]
 #include "kgs_avatar.hpp"
 #include "msplat.hpp"
 
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <sstream>
 
 using namespace kgs;
 namespace fs = std::filesystem;
@@ -647,9 +649,75 @@ static bool checkCrossRender(json &js, const std::string &dumpDir) {
     return ok;
 }
 
+// §3.1 normative examples A/B/C, §3 validity and compatibility rules.
+static Skeleton exampleA() {
+    Skeleton s;
+    const double r = std::sqrt(0.5);
+    Joint a; a.name = "root"; a.parent = -1; a.rest_t[1] = 0.95; a.rest_q = {1, 0, 0, 0};
+    Joint b; b.name = "spine"; b.parent = 0; b.rest_t[1] = 0.5; b.rest_q = {-r, 0, 0, -r};
+    s.joints = {a, b};
+    s.scale_chain = {"root", "spine"};
+    return s;
+}
+
+static bool checkIds(json &js) {
+    bool ok = true;
+    auto hit = [&](const char *name, bool cond) { ok &= report(js, name, cond ? 1 : 0, 1, false); };
+    Skeleton A = exampleA(), B = exampleA(), C = exampleA();
+    B.joints[0].rest_t[0] = 0.95; B.joints[0].rest_t[1] = 0;
+    C.joints[1].rest_q = {0.1234565, 0, 0, std::sqrt(1 - 0.1234565 * 0.1234565)};
+    std::string ta, a2, a1, tb, b2, b1, tc, c2;
+    skeletonHashes(A, ta, a2, &a1);
+    skeletonHashes(B, tb, b2, &b1);
+    skeletonHashes(C, tc, c2);
+    hit("ids_3_1_A_topology", ta == "669c18488033448507ad12c096ead839ea3045eef7d29d30a772710852f1d648" && tb == ta);
+    hit("ids_3_1_AB_v1_collision", a1 == "cd5f0a73e5f3336d8a156fdb374b4a7313e18f64d12306b80037498e3d32f3a5" && b1 == a1);
+    hit("ids_3_1_A_v2", a2 == "682eabe998e9c898909e2306748d8836e49b45635a23479e2e8430c03ef96126");
+    hit("ids_3_1_B_v2", b2 == "646312479173e0f08e68f97fa4db3c95e5126232659464add6f6c0c39a53b34c");
+    hit("ids_3_1_C_topology", tc == "968c0c18e9f60b6353ffe95b9b8ab010353b0fae4b9cb08fb75c80fdc3078f91");
+    hit("ids_3_1_C_v2", c2 == "7b0557d6be5bf021714dbeca5bdd152090dc0a59f98591e669a03eea9fd63140");
+    // C read back from JSON text (the double literal of §3.1): parsing must not change the id
+    {
+        json j = json::parse(R"({"schema_version":1,"id_version":2,"units":"m","topology_id":"968c0c18e9f60b6353ffe95b9b8ab010353b0fae4b9cb08fb75c80fdc3078f91",
+            "skeleton_id":"7b0557d6be5bf021714dbeca5bdd152090dc0a59f98591e669a03eea9fd63140","scale_chain":["root","spine"],
+            "joints":[{"name":"root","parent":-1,"rest_translation":[0,0.95,0],"rest_rotation":[1,0,0,0]},
+                      {"name":"spine","parent":0,"rest_translation":[0,0.5,0],"rest_rotation":[0.1234565,0,0,0.9923499849386556]}]})");
+        std::string p = "/tmp/kgs_check_ids_C.json";
+        std::ofstream(p) << j.dump();
+        bool good = true;
+        try { readSkeleton(p); } catch (const std::exception &e) { good = false; fprintf(stderr, "  C: %s\n", e.what()); }
+        hit("ids_3_1_C_json_roundtrip", good);
+        Skeleton C32 = C;
+        for (auto &x : C32.joints[1].rest_q) x = (double)(float)x;
+        std::string t32, s32;
+        skeletonHashes(C32, t32, s32);
+        hit("ids_3_1_C_float32_is_wrong_id", s32 == "4ca54648a0bc5e4a5e60a19f1bef5b97ebbca4474ec6af04f461a37d3781d52e");
+    }
+    hit("valid_A", skeletonError(A).empty() && scaleChainError(A).empty());
+    const char *badNames[] = {"sp|ine", "sp\nine", "sp\rine", "", "root"};
+    bool rej = true;
+    for (const char *n : badNames) { Skeleton X = exampleA(); X.joints[1].name = n; rej &= !skeletonError(X).empty(); }
+    { Skeleton X = exampleA(); X.joints[1].parent = -1; rej &= !skeletonError(X).empty(); }
+    { Skeleton X = exampleA(); X.joints[1].parent = 1; rej &= !skeletonError(X).empty(); }
+    { Skeleton X = exampleA(); X.joints[1].rest_t[0] = NAN; rej &= !skeletonError(X).empty(); }
+    hit("validity_rejects_bad_skeletons", rej);
+    { Skeleton X = exampleA(); X.scale_chain = {"spine"}; bool r1 = !scaleChainError(X).empty();
+      X.scale_chain = {"root"}; bool r2 = !scaleChainError(X).empty();
+      hit("scale_chain_validity", r1 && r2); }
+    for (Skeleton *k : {&A, &B, &C}) skeletonHashes(*k, k->topology_id, k->skeleton_id);
+    bool same = true;
+    hit("compat_A_B_retarget", compatError(A, B, &same).empty() && !same);
+    { Skeleton X = B; X.scale_chain = {"root"}; hit("compat_rejects_chain_mismatch", !compatError(A, X).empty()); }
+    { Skeleton X = A; Joint h; h.name = "head"; h.parent = 1; h.rest_t[1] = 0.2; X.joints.push_back(h);
+      skeletonHashes(X, X.topology_id, X.skeleton_id);
+      hit("compat_rejects_joint_count", compatError(A, X).find("joint count") == 0); }
+    hit("compat_rejects_topology", compatError(A, C) == "topology_id differs");
+    return ok;
+}
+
 // Contract readers: hashes, §1 quaternion test, npy/ply/avatar round trips.
 static bool checkContract(json &js, const std::string &tmp) {
-    bool ok = true;
+    bool ok = checkIds(js);
     Quat q = {std::sqrt(0.5), 0, 0, std::sqrt(0.5)};
     double z[3] = {0, 0, 0};
     Mat34 M = quatToMat(q, z);
@@ -736,10 +804,10 @@ static Gaussians initFromDepth(const Skeleton &s, const Views &v, const PoseStre
     std::vector<size_t> order(pts.size());
     std::iota(order.begin(), order.end(), 0);
     for (size_t i = order.size(); i > 1; i--) std::swap(order[i - 1], order[(size_t)(R.u() * i) % i]);
-    order.resize(std::min<size_t>(order.size(), (size_t)target));
     auto Grest = restWorld(s);
     // segments: joint j → each child c (bone carries joint j's transform); leaf joints get none
     for (size_t oi : order) {
+        if (g.N >= target) break;  // refill: rejected points are replaced by the next shuffled ones (N0 = target)
         const auto &P = pts[oi];
         int fi = owner[oi];
         auto G = forwardKinematics(s, &p.local_rotations[(size_t)v.frames[fi].pose_index * J * 4],
@@ -796,11 +864,200 @@ static Gaussians initFromDepth(const Skeleton &s, const Views &v, const PoseStre
     return g;
 }
 
+// ---------------------------------------------------------------- init from the §5.1 body mesh
+
+// §5.1 4-influence rule: merge repeated joints, top 4 by weight (ties: lower index), renormalise, pad 0/0.
+static void reduce4(std::vector<std::pair<int, double>> acc, int32_t *ix, float *w) {
+    std::sort(acc.begin(), acc.end(), [](auto &a, auto &b) { return a.first < b.first; });
+    std::vector<std::pair<int, double>> m;
+    for (auto &e : acc) {
+        if (!(e.second > 0)) continue;
+        if (!m.empty() && m.back().first == e.first) m.back().second += e.second;
+        else m.push_back(e);
+    }
+    std::stable_sort(m.begin(), m.end(), [](auto &a, auto &b) { return a.second > b.second; });  // ties keep lower index
+    if (m.size() > 4) m.resize(4);
+    double sum = 0;
+    for (auto &e : m) sum += e.second;
+    if (!(sum > 0)) throw std::runtime_error("init-mesh: vertex without positive skin weight");
+    for (int k = 0; k < 4; k++) {
+        ix[k] = k < (int)m.size() ? m[k].first : 0;
+        w[k] = k < (int)m.size() ? (float)(m[k].second / sum) : 0.f;
+    }
+}
+
+// Gaussians sampled on the MHR helper mesh (area-weighted, uniform barycentric), skin = barycentric blend of
+// the vertex weights (§5.1 rule), flat discs tangent to the surface, colour from visible training views.
+static Gaussians initFromMesh(const Skeleton &s, const std::string &dir, const Views &v, const PoseStream &p,
+                              const std::vector<int> &colorFrames, int target, float opacity0, double sigmaScale, json &info, Rng &R) {
+    Skeleton ms = readSkeleton(dir + "/skeleton.json");
+    std::ifstream mf(dir + "/mesh.json");
+    if (!mf) throw std::runtime_error("init-mesh: no mesh.json in " + dir);
+    json mj = json::parse(mf);
+    if (mj.value("schema_version", 0) != 1) throw std::runtime_error("init-mesh: mesh.json schema_version != 1");
+    if (mj.value("skeleton_id", std::string()) != ms.skeleton_id)
+        throw std::runtime_error("init-mesh: mesh.json skeleton_id != v2 id of body_mesh/skeleton.json (§5.1)");
+    if (ms.skeleton_id != s.skeleton_id)
+        throw std::runtime_error("init-mesh: body mesh skeleton_id != pose stream skeleton_id (fit the take with --shape-from)");
+    // consumer gate (Codex avatar-baglama-2 #1): body_mesh.py's sampled-Gaussian skin error must be measured and <= 10 mm
+    {
+        const json &gs = mj.value("diagnostics", json::object()).value("gaussian_sample_skin", json());
+        if (!gs.is_object() || !gs.contains("max_m") || !(gs["max_m"].get<double>() <= 0.010))
+            throw std::runtime_error("init-mesh: mesh.json diagnostics.gaussian_sample_skin.max_m missing or > 10 mm");
+        if (mj.value("rebind_threshold_m", 0.0) != 0.010 || !(mj.value("rebind_error_max_m", 1.0) <= 0.010))
+            throw std::runtime_error("init-mesh: §5.1 gate rebind_error_max_m missing or > 10 mm");
+    }
+    Npy Vn = readNpy(dir + "/rest_vertices.npy"), Fn = readNpy(dir + "/faces.npy");
+    Npy SI = readNpy(dir + "/skin_indices.npy"), SW = readNpy(dir + "/skin_weights.npy");
+    if (Vn.descr != "<f4" || Fn.descr != "<i4" || SI.descr != "<i4" || SW.descr != "<f4" || Vn.shape.size() != 2 ||
+        Vn.shape[1] != 3 || Fn.shape.size() != 2 || Fn.shape[1] != 3 || SI.shape != SW.shape || SI.shape.size() != 2 ||
+        SI.shape[0] != Vn.shape[0] || SI.shape[1] < 1 || SI.shape[1] > 8)
+        throw std::runtime_error("init-mesh: body_mesh arrays do not match §5.1 dtypes/shapes");
+    const int64_t NV = Vn.shape[0], NF = Fn.shape[0], K = SI.shape[1];
+    auto V = Vn.f32();
+    std::vector<int32_t> F(NF * 3), si(NV * K);
+    memcpy(F.data(), Fn.bytes.data(), F.size() * 4);
+    memcpy(si.data(), SI.bytes.data(), si.size() * 4);
+    auto sw = SW.f32();
+    for (auto f : F) if (f < 0 || f >= NV) throw std::runtime_error("init-mesh: face index out of range");
+    for (int64_t i = 0; i < NV * K; i++)
+        if (!std::isfinite(sw[i]) || sw[i] < 0 || si[i] < 0 || si[i] >= s.J() || (sw[i] == 0 && si[i] != 0))
+            throw std::runtime_error("init-mesh: bad skin slot (§5.1: finite, >= 0, index < J, unused slot 0/0)");
+    for (int64_t i = 0; i < NV; i++) {  // §5.1 row sum 1, same tolerance as check_contract.py (Codex avatar-baglama-4 #3)
+        double t = 0;
+        for (int k = 0; k < K; k++) t += sw[i * K + k];
+        if (std::abs(t - 1) > 1e-4) throw std::runtime_error("init-mesh: skin row weights do not sum to 1");
+    }
+    // per-vertex 4-slot form
+    std::vector<int32_t> vi4(NV * 4);
+    std::vector<float> vw4(NV * 4);
+    for (int64_t i = 0; i < NV; i++) {
+        std::vector<std::pair<int, double>> acc;
+        for (int k = 0; k < K; k++) acc.push_back({si[i * K + k], sw[i * K + k]});
+        reduce4(acc, &vi4[i * 4], &vw4[i * 4]);
+    }
+    // area CDF
+    std::vector<double> cdf(NF);
+    std::vector<std::array<double, 3>> nrm(NF);
+    double total = 0;
+    for (int64_t f = 0; f < NF; f++) {
+        const float *a = &V[F[f * 3] * 3], *b = &V[F[f * 3 + 1] * 3], *c = &V[F[f * 3 + 2] * 3];
+        double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        double l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        total += 0.5 * l;
+        cdf[f] = total;
+        nrm[f] = l > 0 ? std::array<double, 3>{n[0] / l, n[1] / l, n[2] / l} : std::array<double, 3>{0, 0, 0};
+    }
+    if (NF == 0 || !std::isfinite(total) || !(total > 0) || target <= 0 || !(sigmaScale > 0))
+        throw std::runtime_error("init-mesh: empty or zero-area mesh, or bad --init-points/--mesh-sigma");
+    const double sig_t = sigmaScale * std::sqrt(total / target), sig_n = 0.1 * sig_t;
+    if (!std::isfinite(sig_t) || !(sig_n > 0)) throw std::runtime_error("init-mesh: non-finite or zero Gaussian scale (--mesh-sigma)");
+    Gaussians g;
+    g.restBases = 3;
+    std::vector<std::array<double, 3>> normals;
+    for (int n = 0; n < target; n++) {
+        int64_t f = std::lower_bound(cdf.begin(), cdf.end(), R.u() * total) - cdf.begin();
+        f = std::min<int64_t>(f, NF - 1);
+        if (nrm[f][0] == 0 && nrm[f][1] == 0 && nrm[f][2] == 0) { n--; continue; }  // degenerate face (zero area)
+        double r1 = std::sqrt(R.u()), r2 = R.u();
+        double bc[3] = {1 - r1, r1 * (1 - r2), r1 * r2};
+        const int32_t *tri = &F[f * 3];
+        std::vector<std::pair<int, double>> acc;
+        for (int k = 0; k < 3; k++) {
+            for (int c = 0; c < 4; c++) acc.push_back({vi4[tri[k] * 4 + c], bc[k] * vw4[tri[k] * 4 + c]});
+        }
+        int32_t ix[4];
+        float w[4];
+        reduce4(acc, ix, w);
+        for (int c = 0; c < 3; c++)
+            g.means.push_back((float)(bc[0] * V[tri[0] * 3 + c] + bc[1] * V[tri[1] * 3 + c] + bc[2] * V[tri[2] * 3 + c]));
+        for (int k = 0; k < 4; k++) { g.skin_idx.push_back(ix[k]); g.skin_w.push_back(w[k]); }
+        const float *a = &V[tri[0] * 3], *b = &V[tri[1] * 3];
+        double t1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const auto &nn = nrm[f];
+        double dt = t1[0] * nn[0] + t1[1] * nn[1] + t1[2] * nn[2];
+        for (int c = 0; c < 3; c++) t1[c] -= dt * nn[c];
+        double lt = std::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+        for (auto &x : t1) x /= lt;
+        double t2[3] = {nn[1] * t1[2] - nn[2] * t1[1], nn[2] * t1[0] - nn[0] * t1[2], nn[0] * t1[1] - nn[1] * t1[0]};
+        double Rm[9] = {t1[0], t2[0], nn[0], t1[1], t2[1], nn[1], t1[2], t2[2], nn[2]};  // columns t1, t2, n
+        Quat q = matToQuat(Rm);
+        g.quats.insert(g.quats.end(), {(float)q[0], (float)q[1], (float)q[2], (float)q[3]});
+        g.scales.insert(g.scales.end(), {(float)std::log(sig_t), (float)std::log(sig_t), (float)std::log(sig_n)});
+        g.opacities.push_back(std::log(opacity0 / (1 - opacity0)));
+        for (int c = 0; c < 9; c++) g.f_rest.push_back(0.f);
+        normals.push_back(nn);
+        g.N++;
+    }
+    // colour: mean sRGB over training views where the posed point is visible (mask, depth within 3 cm, facing)
+    std::vector<double> csum(g.N * 3, 0);
+    std::vector<int> ccount(g.N, 0);
+    auto Grest = restWorld(s);
+    const double *W = v.world_from_camera;  // camera->world (rigid); world->camera = transpose
+    for (int fi : colorFrames) {
+        FrameData d = loadFrame(v, v.frames[fi]);
+        const int pi = v.frames[fi].pose_index;
+        auto G = forwardKinematics(s, &p.local_rotations[(size_t)pi * s.J() * 4], &p.root_translation[(size_t)pi * 3]);
+        std::vector<Mat34> M(s.J());
+        for (int j = 0; j < s.J(); j++) M[j] = mul(G[j], invAffine(Grest[j]));
+        for (int64_t i = 0; i < g.N; i++) {
+            Mat34 A{};
+            for (int k = 0; k < 4; k++) {
+                float w = g.skin_w[i * 4 + k];
+                if (w == 0) continue;
+                for (int e = 0; e < 12; e++) A[e] += w * M[g.skin_idx[i * 4 + k]][e];
+            }
+            const float *mu = &g.means[i * 3];
+            double pw[3], nw[3];
+            for (int r = 0; r < 3; r++) {
+                pw[r] = A[r * 4] * mu[0] + A[r * 4 + 1] * mu[1] + A[r * 4 + 2] * mu[2] + A[r * 4 + 3];
+            }
+            // posed normal of the local tangent plane: A^-T n (A is a general affine blend, §8; Codex #8);
+            // near-singular blends (det <= 0.2, as in the heuristic init) give no colour sample for this frame
+            double detA = A[0] * (A[5] * A[10] - A[6] * A[9]) - A[1] * (A[4] * A[10] - A[6] * A[8]) + A[2] * (A[4] * A[9] - A[5] * A[8]);
+            if (!(detA > 0.2)) continue;
+            Mat34 Ai = invAffine(A);
+            for (int r = 0; r < 3; r++) nw[r] = Ai[r] * normals[i][0] + Ai[4 + r] * normals[i][1] + Ai[8 + r] * normals[i][2];
+            double rel[3] = {pw[0] - W[3], pw[1] - W[7], pw[2] - W[11]}, pc[3];
+            for (int r = 0; r < 3; r++) pc[r] = W[r] * rel[0] + W[4 + r] * rel[1] + W[8 + r] * rel[2];
+            if (!(pc[2] < -0.1)) continue;
+            if (nw[0] * rel[0] + nw[1] * rel[1] + nw[2] * rel[2] >= 0) continue;  // back-facing
+            double u = v.fx * pc[0] / (-pc[2]) + v.cx, vv = v.fy * pc[1] / pc[2] + v.cy;
+            int col = (int)std::floor(u), row = (int)std::floor(vv);
+            if (col < 0 || row < 0 || col >= v.width || row >= v.height) continue;
+            int px = row * v.width + col;
+            if (!d.mask[px] || !(d.depth[px] > 0) || std::fabs(d.depth[px] + pc[2]) > 0.03) continue;
+            for (int c = 0; c < 3; c++) csum[i * 3 + c] += d.rgb[3 * px + c] / 255.0;
+            ccount[i]++;
+        }
+    }
+    int64_t colored = 0, nb[3] = {0, 0, 0}, cb[3] = {0, 0, 0};  // canonical normal: front (+z) / side / back (-z)
+    for (int64_t i = 0; i < g.N; i++) {
+        for (int c = 0; c < 3; c++) g.f_dc.push_back(ccount[i] ? (float)((csum[i * 3 + c] / ccount[i] - 0.5) / C0) : 0.f);
+        colored += ccount[i] > 0;
+        int b = normals[i][2] > 0.5 ? 0 : normals[i][2] < -0.5 ? 2 : 1;
+        nb[b]++;
+        cb[b] += ccount[i] > 0;
+    }
+    info = {{"source", dir}, {"mesh_V", NV}, {"mesh_F", NF}, {"mesh_K", K}, {"area_m2", total},
+            {"sigma_tangent_m", sig_t}, {"sigma_normal_m", sig_n}, {"opacity0", opacity0},
+            {"color_frames", colorFrames.size()}, {"colored_fraction", g.N ? (double)colored / g.N : 0.0},
+            {"colored_fraction_front_side_back", {nb[0] ? (double)cb[0] / nb[0] : 0.0, nb[1] ? (double)cb[1] / nb[1] : 0.0,
+                                                  nb[2] ? (double)cb[2] / nb[2] : 0.0}},
+            {"count_front_side_back", {nb[0], nb[1], nb[2]}}, {"sigma_scale", sigmaScale},
+            {"visibility", "in image, mask, sensor depth > 0, |depth - z| < 3 cm, A^-T n facing the camera"}};
+    fprintf(stderr, "[kgs] init-mesh: N=%lld, area %.3f m2, sigma_t %.4f m, colored %.1f%%\n", (long long)g.N, total, sig_t,
+            100.0 * colored / std::max<int64_t>(1, g.N));
+    return g;
+}
+
 // ---------------------------------------------------------------- train
 
 static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, const std::string &initDir,
                     const std::string &outDir, const std::string &gtDir, TrainConfig cfg, int testEvery,
-                    int initFrames, int initPoints, bool perturbInit, const std::string &label) {
+                    int initFrames, int initPoints, bool perturbInit, const std::string &label,
+                    const std::string &initMesh, double tailFrac, int colorFrames, float meshOpacity, double meshSigma) {
     auto t0 = std::chrono::steady_clock::now();
     Views v = readViews(viewsDir);
     PoseStream p = readPose(poseDir);
@@ -809,30 +1066,28 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
     Gaussians init;
     if (!initDir.empty()) {
         Avatar a = readAvatar(initDir);
-        if (a.skel.topology_id != s.topology_id) throw std::runtime_error("init avatar and pose stream topology_id differ (§3)");
-        if (a.skel.skeleton_id != s.skeleton_id) {
-            // §3 different character: local rotations copied, root mapped a_rest + s·(p − s_rest)
-            auto chainLen = [](const Skeleton &k) {
-                double L = 0;
-                for (auto &n : k.scale_chain)
-                    for (auto &J : k.joints)
-                        if (J.name == n && J.parent >= 0) L += std::sqrt(J.rest_t[0] * J.rest_t[0] + J.rest_t[1] * J.rest_t[1] + J.rest_t[2] * J.rest_t[2]);
-                return L;
-            };
-            double ls = chainLen(s), la = chainLen(a.skel);
-            if (!(ls > 0 && la > 0)) throw std::runtime_error("§3 retarget needs non-empty scale_chain in both skeletons");
-            double sc = la / ls;
+        bool same = false;
+        std::string ce = compatError(s, a.skel, &same);
+        if (!ce.empty()) throw std::runtime_error("init avatar vs pose stream (§3): " + ce);
+        if (!same) {
+            // §3 different rest: local rotations copied, root p_avatar = a_rest + s·(p − s_rest), s over the shared chain
+            const double sc = scaleChainLength(a.skel) / scaleChainLength(s);
             for (int t = 0; t < p.T; t++)
                 for (int k = 0; k < 3; k++)
                     p.root_translation[(size_t)t * 3 + k] =
                         (float)(a.skel.joints[0].rest_t[k] + sc * (p.root_translation[(size_t)t * 3 + k] - s.joints[0].rest_t[k]));
-            fprintf(stderr, "[kgs] skeleton_id differs: root retargeted (scale %.4f)\n", sc);
+            fprintf(stderr, "[kgs] skeleton_id differs: root retargeted over the shared scale_chain (scale %.4f)\n", sc);
         }
         s = a.skel;  // the avatar's bone lengths
         init = a.g;
     }
-    // frames: valid poses only; every testEvery-th valid frame held out
-    std::vector<int> trainV, testV;
+    // frames: valid poses only; the last tailFrac of valid views (time block) is excluded from training AND the
+    // in-training test set; of the rest every testEvery-th valid frame is held out
+    std::vector<int> trainV, testV, tailV;
+    int nvalid = 0;
+    for (auto &fr : v.frames) nvalid += (fr.pose_index >= 0 && fr.pose_index < p.T && p.valid[fr.pose_index]) ? 1 : 0;
+    const int ntail = (int)std::floor(tailFrac * nvalid + 0.5);  // half up, same as fit.py (Codex avatar-baglama-4 #4)
+    int seenValid = 0;
     for (size_t i = 0; i < v.frames.size(); i++) {
         int pi = v.frames[i].pose_index;
         if (pi < 0 || pi >= p.T) throw std::runtime_error("views: pose_index out of range");
@@ -841,14 +1096,22 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
             throw std::runtime_error("views: frame " + std::to_string(v.frames[i].index) + " does not match pose row " +
                                      std::to_string(pi) + " (source_depth_index/time_s)");
         if (!p.valid[pi]) continue;
+        if (seenValid++ >= nvalid - ntail) { tailV.push_back((int)i); continue; }
         if (testEvery > 0 && (int)(trainV.size() + testV.size()) % testEvery == 0) testV.push_back((int)i);
         else trainV.push_back((int)i);
     }
     if (trainV.empty()) throw std::runtime_error("no valid training frames (check --test-every)");
-    if (initDir.empty()) {
+    json initInfo;
+    if (!initMesh.empty()) {
+        if (!initDir.empty()) throw std::runtime_error("--init and --init-mesh are exclusive");
+        std::vector<int> ids;
+        for (int k = 0; k < colorFrames; k++) ids.push_back(trainV[(size_t)k * trainV.size() / colorFrames]);
+        init = initFromMesh(s, initMesh, v, p, ids, initPoints, meshOpacity, meshSigma, initInfo, R);
+    } else if (initDir.empty()) {
         std::vector<int> ids;
         for (int k = 0; k < initFrames; k++) ids.push_back(trainV[(size_t)k * trainV.size() / initFrames]);
         init = initFromDepth(s, v, p, ids, initPoints, 0.05f, R);
+        initInfo = {{"source", "depth (heuristic bone-proximity skin)"}, {"frames", ids}};
     }
     if (perturbInit) {  // parameter-recovery experiment: same N, corrupted start
         for (auto &x : init.means) x += (float)(0.01 * R.n());
@@ -859,6 +1122,8 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
     }
     std::string err = checkSkin(init, s.J());
     if (!err.empty()) throw std::runtime_error("init skin: " + err);
+    if (initDir.empty() && init.N != initPoints)  // both recipes must start from the same N0 (Codex avatar-baglama-2 #4)
+        throw std::runtime_error("init: N0 = " + std::to_string(init.N) + " != --init-points " + std::to_string(initPoints));
     KgsView kv = makeView(v);
     Trainer tr(s, init, kv, cfg);
     auto loadF = [&](int vi) {
@@ -898,6 +1163,19 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
     js["load_seconds"] = std::chrono::duration<double>(t1 - t0).count();
     js["train_frames"] = trainV.size();
     js["test_frames"] = testV.size();
+    js["tail_frames"] = tailV.size();
+    js["config"] = {{"seed", cfg.seed}, {"iters", cfg.iters}, {"densify", cfg.densify}, {"init_points", initPoints},
+                    {"init_frames", initFrames}, {"test_every", testEvery}, {"holdout_tail_frac", tailFrac},
+                    {"init_mesh", initMesh}, {"color_frames", colorFrames}, {"mesh_opacity", meshOpacity},
+                    {"mesh_sigma", meshSigma}, {"w_mask", cfg.w_mask}, {"w_depth", cfg.w_depth}, {"ssim_weight", cfg.ssim_weight},
+                    {"grad_thresh", cfg.grad_thresh}, {"sh_degree", cfg.sh_degree}, {"views", viewsDir}, {"pose", poseDir},
+                    {"skeleton_id", s.skeleton_id}};
+    js["init"] = initInfo;
+    js["mount_rotate_deg"] = v.mount_rotate_deg;
+    js["view_size"] = {v.width, v.height};
+    js["split"] = {{"train", trainV}, {"test", testV}, {"tail", tailV}, {"tail_frac", tailFrac}, {"test_every", testEvery},
+                   {"note", "view indices (views.json frames[].index order); tail = last tail_frac of valid views, "
+                            "excluded from training and from the in-training test set"}};
     fs::create_directories(outDir + "/eval");
     auto evalSet = [&](const std::vector<int> &ids, const char *name, int dumpFirst) {
         std::vector<double> pf, pm, dz, iou, cov;
@@ -938,7 +1216,7 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
             }
         }
         auto mean = [](const std::vector<double> &x) { return x.empty() ? 0.0 : std::accumulate(x.begin(), x.end(), 0.0) / x.size(); };
-        js[name] = {{"psnr_full_db", mean(pf)}, {"psnr_mask_db", mean(pm)}, {"depth_mae_m", mean(dz)}, {"depth_mae_definition", "mean over frames of MAE on pixels with mask, target depth > 0 and predicted alpha > 1e-3"},
+        js[name] = {{"psnr_full_db", mean(pf)}, {"psnr_mask_db", mean(pm)}, {"depth_mae_m", mean(dz)}, {"depth_mae_definition", "in-training diagnostic only: mean over frames of MAE on pixels with mask, target depth > 0 and predicted alpha > 1e-3 (the pre-registered metric is eval_avatar.py, alpha > 0.5)"},
                     {"depth_coverage", mean(cov)}, {"mask_iou", mean(iou)},
                     {"per_frame_psnr_mask_db", pm}};
         fprintf(stderr, "[eval] %s: PSNR full %.2f dB, mask %.2f dB, depth MAE %.4f m, IoU %.4f (n=%zu)\n", name, mean(pf),
@@ -946,6 +1224,7 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
     };
     evalSet(testV, "test", 3);
     evalSet(trainV, "train", 1);
+    if (!tailV.empty()) evalSet(tailV, "tail", 3);
 
     if (!gtDir.empty()) {
         Avatar gt = readAvatar(gtDir);
@@ -983,6 +1262,97 @@ static int cmdTrain(const std::string &viewsDir, const std::string &poseDir, con
     return 0;
 }
 
+// ---------------------------------------------------------------- render (for external evaluation)
+
+// Renders the avatar for chosen views of a take: PREFIX_{rgb,alpha,depth,index}.npy. With --repeat N the first
+// view is also drawn N times and the max 8-bit difference between consecutive draws is printed (§12).
+static int cmdRender(const std::string &avatarDir, const std::string &viewsDir, const std::string &poseDir,
+                     const std::string &prefix, const std::string &frameList, int repeat, bool allowRetarget) {
+    Avatar a = readAvatar(avatarDir);
+    Views v = readViews(viewsDir);
+    PoseStream p = readPose(poseDir);
+    bool same = false;
+    std::string ce = compatError(p.skel, a.skel, &same);
+    if (!ce.empty()) throw std::runtime_error("render: pose stream vs avatar (§3): " + ce);
+    if (!same && !allowRetarget) throw std::runtime_error("render: skeleton_id differs (pass --allow-retarget to retarget)");
+    if (!same) {
+        const double sc = scaleChainLength(a.skel) / scaleChainLength(p.skel);
+        for (int t = 0; t < p.T; t++)
+            for (int k = 0; k < 3; k++)
+                p.root_translation[(size_t)t * 3 + k] =
+                    (float)(a.skel.joints[0].rest_t[k] + sc * (p.root_translation[(size_t)t * 3 + k] - p.skel.joints[0].rest_t[k]));
+    }
+    std::vector<int> ids;
+    {
+        std::stringstream ss(frameList);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) if (!tok.empty()) ids.push_back(std::stoi(tok));
+    }
+    if (ids.empty()) throw std::runtime_error("render: empty --frames");
+    TrainConfig cfg;
+    cfg.sh_degree = 3;  // use every SH band the avatar has
+    KgsView kv = makeView(v);
+    Trainer tr(a.skel, a.g, kv, cfg);
+    const int64_t n = ids.size(), H = v.height, Wd = v.width;
+    std::vector<uint8_t> rgb8(n * H * Wd * 3);
+    std::vector<float> al(n * H * Wd), dp(n * H * Wd);
+    std::vector<int64_t> idx;
+    for (int64_t k = 0; k < n; k++) {
+        const ViewFrame &f = v.frames.at(ids[k]);
+        if (f.index != ids[k]) throw std::runtime_error("render: views.json frames not indexed 0..N-1");
+        if (f.pose_index < 0 || f.pose_index >= p.T) throw std::runtime_error("render: pose_index out of range");
+        if (f.source_depth_index != p.source_depth_index[f.pose_index]) throw std::runtime_error("render: view/pose mismatch");
+        std::vector<float> rgb, alpha, depth;
+        tr.render(posedBones(a.skel, p, f.pose_index), rgb, &alpha, &depth);
+        for (float x : rgb) if (!std::isfinite(x)) throw std::runtime_error("render: non-finite RGB");
+        for (size_t i = 0; i < alpha.size(); i++)
+            if (!std::isfinite(alpha[i]) || !std::isfinite(depth[i])) throw std::runtime_error("render: non-finite alpha/depth");
+        for (int64_t i = 0; i < H * Wd * 3; i++) rgb8[k * H * Wd * 3 + i] = (uint8_t)std::lround(std::min(1.f, std::max(0.f, rgb[i])) * 255);
+        memcpy(&al[k * H * Wd], alpha.data(), H * Wd * 4);
+        memcpy(&dp[k * H * Wd], depth.data(), H * Wd * 4);
+        idx.push_back(ids[k]);
+    }
+    writeNpy(prefix + "_rgb.npy", "<u1", {n, H, Wd, 3}, rgb8.data());
+    writeNpy(prefix + "_alpha.npy", "<f4", {n, H, Wd}, al.data());
+    writeNpy(prefix + "_depth.npy", "<f4", {n, H, Wd}, dp.data());
+    writeNpy(prefix + "_index.npy", "<i8", {n}, idx.data());
+    if (repeat > 1) {
+        const ViewFrame &f = v.frames.at(ids[0]);
+        auto bones = posedBones(a.skel, p, f.pose_index);
+        // §12: 8-bit RGBA of consecutive draws; max abs difference and fraction of differing pixels
+        auto rgba8 = [&](std::vector<uint8_t> &o) {
+            std::vector<float> c, al;
+            tr.render(bones, c, &al);
+            o.resize((size_t)H * Wd * 4);
+            for (int64_t i = 0; i < H * Wd; i++) {
+                for (int k = 0; k < 3; k++) o[i * 4 + k] = (uint8_t)std::lround(std::min(1.f, std::max(0.f, c[i * 3 + k])) * 255);
+                o[i * 4 + 3] = (uint8_t)std::lround(std::min(1.f, std::max(0.f, al[i])) * 255);
+            }
+        };
+        std::vector<uint8_t> prev, cur;
+        int maxd = 0;
+        int64_t diffpx = 0;
+        rgba8(prev);
+        for (int r = 1; r < repeat; r++) {
+            rgba8(cur);
+            for (int64_t i = 0; i < H * Wd; i++) {
+                bool dif = false;
+                for (int k = 0; k < 4; k++) {
+                    int d = std::abs((int)cur[i * 4 + k] - (int)prev[i * 4 + k]);
+                    maxd = std::max(maxd, d);
+                    dif |= d > 0;
+                }
+                diffpx += dif;
+            }
+            prev.swap(cur);
+        }
+        fprintf(stdout, "{\"repeat\": %d, \"view\": %d, \"max_abs_diff_rgba8\": %d, \"differing_pixel_fraction\": %.9f}\n", repeat,
+                ids[0], maxd, (double)diffpx / ((double)(repeat - 1) * H * Wd));
+    }
+    fprintf(stderr, "[render] %lld views -> %s_*.npy\n", (long long)n, prefix.c_str());
+    return 0;
+}
+
 int main(int argc, char **argv) {
     CLI::App app{"kgs-avatar: KineticGS avatar (canonical Gaussians + LBS) on msplat"};
     app.require_subcommand(1);
@@ -998,7 +1368,27 @@ int main(int argc, char **argv) {
     toy->add_option("--seed", seed);
     auto *chk = app.add_subcommand("check", "gradient / cross-render / contract checks");
     chk->add_option("--out", out);
+    std::string initMesh, frames;
+    double tailFrac = 0;
+    int colorFrames = 24, repeat = 0;
+    float meshOpacity = 0.7f;
+    double meshSigma = 0.7;
     auto *trn = app.add_subcommand("train", "train an avatar from views + pose");
+    trn->add_option("--init-mesh", initMesh, "NAME_mhr/body_mesh (§5.1): Gaussians sampled on the MHR mesh with its skin");
+    trn->add_option("--holdout-tail-frac", tailFrac, "last fraction of valid views excluded from training (time block)");
+    trn->add_option("--color-frames", colorFrames, "training views used to colour the mesh init");
+    trn->add_option("--mesh-opacity", meshOpacity, "initial opacity of mesh-init Gaussians");
+    trn->add_option("--mesh-sigma", meshSigma, "tangent sigma = this x sqrt(mesh area / N)");
+    std::string ravatar;
+    auto *rnd = app.add_subcommand("render", "render an avatar for given views of a take (npy output)");
+    rnd->add_option("--avatar", ravatar)->required();
+    rnd->add_option("--views", views)->required();
+    rnd->add_option("--pose", pose)->required();
+    rnd->add_option("--out", out, "output prefix")->required();
+    rnd->add_option("--frames", frames, "comma-separated view indices")->required();
+    rnd->add_option("--repeat", repeat, "draw the first view N times and report differences (§12)");
+    bool allowRetarget = false;
+    rnd->add_flag("--allow-retarget", allowRetarget, "retarget a different skeleton_id (§3) instead of refusing");
     trn->add_option("--views", views)->required();
     trn->add_option("--pose", pose)->required();
     trn->add_option("--out", out)->required();
@@ -1024,8 +1414,10 @@ int main(int argc, char **argv) {
         if (*chk) return cmdCheck(out);
         if (*trn) {
             cfg.densify = !noDensify;
-            return cmdTrain(views, pose, init, out, gt, cfg, testEvery, initFrames, initPoints, perturb, label);
+            return cmdTrain(views, pose, init, out, gt, cfg, testEvery, initFrames, initPoints, perturb, label, initMesh,
+                            tailFrac, colorFrames, meshOpacity, meshSigma);
         }
+        if (*rnd) return cmdRender(ravatar, views, pose, out, frames, repeat, allowRetarget);
     } catch (const std::exception &e) {
         fprintf(stderr, "kgs-avatar: %s\n", e.what());
         return 2;

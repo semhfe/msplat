@@ -1,4 +1,4 @@
-// KineticGS interface contract v1.1: .npy, skeleton.json, pose/, views.json,
+// KineticGS interface contract v1.2 (+ v1.2.1 portrait views): .npy, skeleton.json, pose/, views.json,
 // avatar/ (PLY dialect + skinning), kinematics. See kgs_avatar.hpp.
 #include "kgs_avatar.hpp"
 #include "loaders.hpp"
@@ -201,9 +201,9 @@ Quat matToQuat(const double R[9]) {
 // ============================== skeleton ======================================
 
 static std::string f6(double v) {
-    char b[64];
-    snprintf(b, sizeof(b), "%.6f", v);
-    return strcmp(b, "-0.000000") == 0 ? "0.000000" : b;
+    std::string b(std::snprintf(nullptr, 0, "%.6f", v), '\0');  // full width: |v| up to ~1e308 (Codex avatar-baglama-4 #10)
+    std::snprintf(b.data(), b.size() + 1, "%.6f", v);
+    return b == "-0.000000" ? "0.000000" : b;
 }
 
 static std::string sha256hex(const std::string &s) {
@@ -214,25 +214,88 @@ static std::string sha256hex(const std::string &s) {
     return hex;
 }
 
-void skeletonHashes(const Skeleton &s, std::string &topo, std::string &skel) {
-    std::string a, b;
+void skeletonHashes(const Skeleton &s, std::string &topo, std::string &skel, std::string *skel_v1) {
+    // §3 v1.2: binary64 inputs, no normalisation/downcast; v2 = root line carries |tx,ty,tz
+    std::string a, b, c;
     for (size_t i = 0; i < s.joints.size(); i++) {
         const Joint &j = s.joints[i];
         Quat q = j.rest_q;
         double first_nz = 0;
         for (int k = 1; k < 4; k++) if (q[k] != 0) { first_nz = q[k]; break; }
-        if (q[0] < 0 || (q[0] == 0 && first_nz < 0)) for (auto &c : q) c = -c;
+        if (q[0] < 0 || (q[0] == 0 && first_nz < 0)) for (auto &x : q) x = -x;
         double L = std::sqrt(j.rest_t[0] * j.rest_t[0] + j.rest_t[1] * j.rest_t[1] + j.rest_t[2] * j.rest_t[2]);
         double d[3] = {0, 0, 0};
         if (j.parent >= 0 && L > 0) for (int k = 0; k < 3; k++) d[k] = j.rest_t[k] / L;
         std::string line = j.name + "|" + std::to_string(j.parent) + "|" + f6(q[0]) + "," + f6(q[1]) + "," + f6(q[2]) +
                            "," + f6(q[3]) + "|" + f6(d[0]) + "," + f6(d[1]) + "," + f6(d[2]);
-        if (i) { a += "\n"; b += "\n"; }
+        if (i) { a += "\n"; b += "\n"; c += "\n"; }
         a += line;
         b += line + "|" + f6(L);
+        c += line + "|" + (j.parent < 0 ? f6(j.rest_t[0]) + "," + f6(j.rest_t[1]) + "," + f6(j.rest_t[2]) : f6(L));
     }
     topo = sha256hex(a);
-    skel = sha256hex(b);
+    skel = sha256hex(c);
+    if (skel_v1) *skel_v1 = sha256hex(b);
+}
+
+std::string skeletonError(const Skeleton &s) {
+    if (s.joints.empty()) return "no joints";
+    for (size_t i = 0; i < s.joints.size(); i++) {
+        const Joint &J = s.joints[i];
+        if (J.name.empty()) return "empty joint name at " + std::to_string(i);
+        for (unsigned char ch : J.name)
+            if (ch == '|' || ch < 32 || ch == 127) return "forbidden character in joint name at " + std::to_string(i);
+        if (i == 0 ? J.parent != -1 : !(J.parent >= 0 && J.parent < (int)i)) return "bad parent at joint " + J.name;
+        for (int k = 0; k < 3; k++) if (!std::isfinite(J.rest_t[k])) return "non-finite rest_translation at " + J.name;
+        for (int k = 0; k < 4; k++) if (!std::isfinite(J.rest_q[k])) return "non-finite rest_rotation at " + J.name;
+        for (size_t b = 0; b < i; b++) if (s.joints[b].name == J.name) return "duplicate joint name " + J.name;
+    }
+    return "";
+}
+
+int jointIndex(const Skeleton &s, const std::string &name) {
+    for (int j = 0; j < s.J(); j++) if (s.joints[j].name == name) return j;
+    return -1;
+}
+
+std::string scaleChainError(const Skeleton &s) {
+    const auto &c = s.scale_chain;
+    if (c.empty()) return "scale_chain empty";
+    if (c[0] != s.joints[0].name) return "scale_chain must start at the root";
+    double L = 0;
+    for (size_t k = 0; k < c.size(); k++) {
+        int j = jointIndex(s, c[k]);
+        if (j < 0) return "scale_chain name not a joint: " + c[k];
+        if (k && s.joints[j].parent != jointIndex(s, c[k - 1])) return "scale_chain not a parent->child path at " + c[k];
+        if (k) L += std::sqrt(s.joints[j].rest_t[0] * s.joints[j].rest_t[0] + s.joints[j].rest_t[1] * s.joints[j].rest_t[1] +
+                              s.joints[j].rest_t[2] * s.joints[j].rest_t[2]);
+    }
+    if (!(L > 0)) return "scale_chain length is 0";
+    return "";
+}
+
+double scaleChainLength(const Skeleton &s) {
+    double L = 0;
+    for (size_t k = 1; k < s.scale_chain.size(); k++) {
+        const double *t = s.joints[jointIndex(s, s.scale_chain[k])].rest_t;
+        L += std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+    }
+    return L;
+}
+
+std::string compatError(const Skeleton &stream, const Skeleton &target, bool *same) {
+    std::string e = skeletonError(stream);
+    if (e.empty()) e = skeletonError(target);
+    if (!e.empty()) return e;
+    if (stream.J() != target.J()) return "joint count differs (" + std::to_string(stream.J()) + " vs " + std::to_string(target.J()) + ")";
+    if (stream.topology_id != target.topology_id) return "topology_id differs";
+    bool eq = stream.skeleton_id == target.skeleton_id;
+    if (same) *same = eq;
+    e = scaleChainError(stream);  // validated unconditionally, as check_contract.py does (Codex avatar-baglama-4 #5)
+    if (e.empty()) e = scaleChainError(target);
+    if (!e.empty() || eq) return e;
+    if (stream.scale_chain != target.scale_chain) return "skeleton_id differs and the scale_chain lists differ";
+    return "";
 }
 
 Skeleton readSkeleton(const std::string &path) {
@@ -243,6 +306,8 @@ Skeleton readSkeleton(const std::string &path) {
     for (const char *k : {"units", "topology_id", "skeleton_id", "joints"})
         if (!j.contains(k)) throw std::runtime_error(std::string("skeleton: missing ") + k + " in " + path);
     if (j.at("units") != "m") throw std::runtime_error("skeleton: units must be m");
+    const int idv = j.value("id_version", 1);
+    if (idv != 1 && idv != 2) throw std::runtime_error("skeleton: unknown id_version in " + path);
     Skeleton s;
     s.model = j.value("model", std::string("?"));
     s.topology_id = j.value("topology_id", std::string());
@@ -254,34 +319,29 @@ Skeleton readSkeleton(const std::string &path) {
         J.parent = jj.at("parent").get<int>();
         for (int k = 0; k < 3; k++) J.rest_t[k] = jj.at("rest_translation")[k].get<double>();
         for (int k = 0; k < 4; k++) J.rest_q[k] = jj.at("rest_rotation")[k].get<double>();
-        if (J.parent >= (int)s.joints.size() || (J.parent < 0 && !s.joints.empty()) || J.parent < -1)
-            throw std::runtime_error("skeleton: joints not in topological order at " + J.name);
         s.joints.push_back(J);
     }
-    if (s.joints.empty()) throw std::runtime_error("skeleton: no joints");
-    for (size_t a = 0; a < s.joints.size(); a++)
-        for (size_t b = a + 1; b < s.joints.size(); b++)
-            if (s.joints[a].name == s.joints[b].name) throw std::runtime_error("skeleton: duplicate joint name " + s.joints[a].name);
-    for (auto &n : s.scale_chain) {
-        bool found = false;
-        for (auto &J : s.joints) found |= J.name == n;
-        if (!found) throw std::runtime_error("skeleton: scale_chain name not a joint: " + n);
-    }
-    std::string t, k;
-    skeletonHashes(s, t, k);
-    if (!s.topology_id.empty() && s.topology_id != t)
-        throw std::runtime_error("skeleton: topology_id does not match the joints (" + path + ")");
-    if (!s.skeleton_id.empty() && s.skeleton_id != k)
-        throw std::runtime_error("skeleton: skeleton_id does not match the joints (" + path + ")");
+    std::string err = skeletonError(s);
+    if (!err.empty()) throw std::runtime_error("skeleton: " + err + " (" + path + ")");
+    err = scaleChainError(s);
+    if (!err.empty()) throw std::runtime_error("skeleton: " + err + " (" + path + ")");
+    std::string t, k2, k1;
+    skeletonHashes(s, t, k2, &k1);
+    if (s.topology_id != t) throw std::runtime_error("skeleton: topology_id does not match the joints (" + path + ")");
+    if (s.skeleton_id != (idv == 2 ? k2 : k1))
+        throw std::runtime_error("skeleton: skeleton_id (id_version " + std::to_string(idv) + ") does not match the joints (" + path + ")");
     s.topology_id = t;
-    s.skeleton_id = k;
+    s.skeleton_id = k2;  // decisions always use v2 (§3)
     return s;
 }
 
 void writeSkeleton(const std::string &path, Skeleton s) {
+    std::string err = skeletonError(s);
+    if (!err.empty()) throw std::runtime_error("skeleton export refused: " + err);
     skeletonHashes(s, s.topology_id, s.skeleton_id);
     json j;
     j["schema_version"] = 1;
+    j["id_version"] = 2;
     j["model"] = s.model;
     j["units"] = "m";
     j["topology_id"] = s.topology_id;
@@ -417,6 +477,9 @@ Views readViews(const std::string &dir) {
     v.fy = c.at("fy").get<double>();
     v.cx = c.at("cx").get<double>();
     v.cy = c.at("cy").get<double>();
+    v.mount_rotate_deg = j.value("mount_rotate_deg", 0);
+    if (v.mount_rotate_deg != 0 && v.mount_rotate_deg != 90 && v.mount_rotate_deg != 270)
+        throw std::runtime_error("views: mount_rotate_deg must be 0, 90 or 270");
     auto &w = j.at("world_from_camera");
     for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) v.world_from_camera[r * 4 + k] = w[r][k].get<double>();
     for (auto &fr : j.at("frames")) {

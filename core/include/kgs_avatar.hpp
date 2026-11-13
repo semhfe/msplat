@@ -1,5 +1,5 @@
 // KineticGS avatar path: interface-contract readers/writers (kineticgs
-// knowledge/10-arayuz-sozlesmesi.md v1.1), kinematics and the avatar trainer.
+// knowledge/10-arayuz-sozlesmesi.md v1.2), kinematics and the avatar trainer.
 #ifndef KGS_AVATAR_HPP
 #define KGS_AVATAR_HPP
 
@@ -48,9 +48,18 @@ struct Skeleton {
     std::vector<Joint> joints;
     int J() const { return (int)joints.size(); }
 };
-void skeletonHashes(const Skeleton &s, std::string &topology_id, std::string &skeleton_id);
-Skeleton readSkeleton(const std::string &path);   // throws on bad order or hash mismatch
-void writeSkeleton(const std::string &path, Skeleton s);  // recomputes the ids
+// §3 v1.2: skeleton_id is the v2 id (root line carries the full rest translation); v1 optional.
+void skeletonHashes(const Skeleton &s, std::string &topology_id, std::string &skeleton_id,
+                    std::string *skeleton_id_v1 = nullptr);
+std::string skeletonError(const Skeleton &s);     // §3 validity; "" when valid
+std::string scaleChainError(const Skeleton &s);   // §3 scale_chain validity; "" when valid
+double scaleChainLength(const Skeleton &s);       // Σ|rest_translation| along scale_chain (root excluded)
+int jointIndex(const Skeleton &s, const std::string &name);
+// §3 compatibility of a pose stream skeleton with the avatar/target skeleton: validity, joint count, topology_id,
+// and when skeleton_id differs identical valid scale_chain lists. "" when compatible; *same = skeleton_id equal.
+std::string compatError(const Skeleton &stream, const Skeleton &target, bool *same = nullptr);
+Skeleton readSkeleton(const std::string &path);   // validity, id_version 1|2 hash check; skeleton_id := v2
+void writeSkeleton(const std::string &path, Skeleton s);  // writes id_version 2, recomputes the ids
 
 // §4 world transforms: G_0 = T(root_t)·R(q_0), G_j = G_parent·T(rest_t_j)·R(q_j).
 std::vector<Mat34> forwardKinematics(const Skeleton &s, const float *local_q /*J*4*/, const float *root_t);
@@ -82,6 +91,7 @@ struct Views {
     std::string dir;
     int width = 0, height = 0;
     double fx = 0, fy = 0, cx = 0, cy = 0;
+    int mount_rotate_deg = 0;  // v1.2.1: informational; size/K already rotated, no extra rotation applied
     double world_from_camera[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     std::vector<ViewFrame> frames;
 };
@@ -202,7 +212,8 @@ private:
     std::vector<double> grad_accum;
     std::vector<int> grad_count;
     int adam_t = 0;
-    uint64_t rng = 1;
+    uint64_t rng = 1;        // densification sampling
+    uint64_t rng_frames = 1; // training-frame order, independent of densification (Codex avatar-baglama-1 #6)
 };
 
 }  // namespace kgs

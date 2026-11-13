@@ -34,6 +34,7 @@ static MTensor gpuCopy(const void *src, std::vector<int64_t> shape, DType dt) {
 Trainer::Trainer(const Skeleton &s, const Gaussians &init, const KgsView &v, const TrainConfig &c)
     : skel(s), view(v), cfg(c) {
     rng = cfg.seed;
+    rng_frames = cfg.seed ^ 0x5DEECE66DULL;
     upload(init);
     bones_gpu = gpu_zeros({(int64_t)skel.J(), 12}, DType::Float32);
     bg_rgb = gpuCopy(cfg.bg, {3}, DType::Float32);
@@ -96,7 +97,7 @@ static unsigned degreeOf(int restBases) {
 
 void Trainer::step(int it) {
     if (train_ids.empty()) throw std::runtime_error("no training frames");
-    const Frame &F = frames[train_ids[(size_t)(urand(rng) * train_ids.size()) % train_ids.size()]];
+    const Frame &F = frames[train_ids[(size_t)(urand(rng_frames) * train_ids.size()) % train_ids.size()]];
     const int H = view.height, W = view.width;
     const unsigned deg = degreeOf(restBases);
     const unsigned degUse = std::min<unsigned>({deg, (unsigned)cfg.sh_degree, (unsigned)(it / std::max(1, cfg.sh_interval))});
