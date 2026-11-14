@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <set>
 #include <sstream>
 
 using namespace kgs;
@@ -458,7 +459,7 @@ static bool checkPipeline(json &js, bool smooth) {
     kgs_raster_backward(bg0, traux, vxy, vcon, vca, vop);
     kgs_avatar_forward(kv, 0, N, mp, cp, op, dc, rest, deg, degUse, bg, zs);
     kgs_raster_backward(bg, trw, vxy, vcon, vcr, vop);
-    kgs_project_backward(kv, N, mp, cp, deg, degUse, vxy, vcon, vcr, vca, zs, vmp, vcp, vdc, vrest);
+    kgs_project_backward(kv, N, mp, cp, rest, deg, degUse, vxy, vcon, vcr, vca, zs, vmp, vcp, vdc, vrest);
     kgs_lbs_backward(N, m, s, q, si, sw, b, vmp, vcp, gm, gs, gq, nullptr);
     msplat_gpu_sync();
     int visible = 0;
@@ -568,7 +569,7 @@ static bool checkProductionBackward(json &js) {
     kgs_lbs_forward(N, m, s, q, si, sw, b, mp, cp);
     kgs_avatar_forward(kv, 0, N, mp, cp, op, dc, rest, 1, 1, bg, 10.f);
     kgs_raster_backward(bg, vr, vxy, vcon, vcr, vop);
-    kgs_project_backward(kv, N, mp, cp, 1, 1, vxy, vcon, vcr, vca, 10.f, vmp, vcp, vdc, vrest);
+    kgs_project_backward(kv, N, mp, cp, rest, 1, 1, vxy, vcon, vcr, vca, 10.f, vmp, vcp, vdc, vrest);
     kgs_lbs_backward(N, m, s, q, si, sw, b, vmp, vcp, gm, gs, gq, nullptr);
     msplat_gpu_sync();
     auto rel = [](const float *a, const std::vector<float> &bb, size_t n) {
@@ -751,6 +752,444 @@ static bool checkContract(json &js, const std::string &tmp) {
     return ok;
 }
 
+// ---------------------------------------------------------------- engine-fix checks (2026-11-14)
+// Targeted scenes for the three rasterizer/projection backward branches and the intersection
+// capacity overflow (knowledge/23-gradyan-tanisal.md §3.7, knowledge/25-motor-duzeltme.md).
+// Gaussians are centred on pixel centres; the loss is linear in the rendered image,
+// L = sum w * rgb, over a few pixels. Reference = central differences through the GPU renderer.
+//
+// Acceptance per parameter group: |an - fd| <= floor + tol * max(|fd|, |an|), floor = float32
+// FD resolution (4 ulp of pixel values summed over |w|, / 2h, times sqrt(entries)).
+// Threshold crossings (alpha >= 1/255, sigma cut, 0.999 cap, output clamp) make L piecewise
+// smooth: an entry whose difference quotient changes between h and h/2 beyond noise is not
+// compared and is reported as inconclusive. This is a heuristic (curvature also triggers it), so
+// every targeted scene names KEY groups that carry the fixed derivative: a key group must have no
+// inconclusive entry and a signal |fd| >= 10 * floor, otherwise the scene fails.
+struct FixScene {
+    std::string name;
+    Gaussians g;
+    std::vector<float> rw;  // [H*W*3] loss weights (kgs runs); static runs use the mask rw != 0
+    double h_means = 1e-3;
+    std::set<std::string> keys;            // groups that must be resolved and carry signal
+    std::set<std::string> static_report;   // groups reported but not gating on the static path
+    bool adam_probe = false;               // static: SH position term must not see the Adam update
+};
+
+static void fixPlace(const Views &v, double j, double i, double Z, float out[3]) {
+    // inverse of pix = f * Xc / Zc + c - 0.5 (identity world_from_camera: Xc = x, Yc = -y, Zc = -z)
+    out[0] = (float)((j - v.cx + 0.5) * Z / v.fx);
+    out[1] = (float)(-(i - v.cy + 0.5) * Z / v.fy);
+    out[2] = (float)(-Z);
+}
+
+static void fixAdd(FixScene &s, const Views &v, double j, double i, double Z, double scale, double logit,
+                   float r, float gg, float b) {
+    float p[3];
+    fixPlace(v, j, i, Z, p);
+    Gaussians &g = s.g;
+    for (int k = 0; k < 3; k++) { g.means.push_back(p[k]); g.scales.push_back((float)std::log(scale)); }
+    g.quats.insert(g.quats.end(), {1.f, 0.f, 0.f, 0.f});
+    g.f_dc.insert(g.f_dc.end(), {r, gg, b});
+    for (int k = 0; k < 3 * g.restBases; k++) g.f_rest.push_back(0.f);
+    g.opacities.push_back((float)logit);
+    g.skin_idx.insert(g.skin_idx.end(), {0, 0, 0, 0});
+    g.skin_w.insert(g.skin_w.end(), {1.f, 0.f, 0.f, 0.f});
+    g.N++;
+}
+
+static unsigned fixDegree(int restBases) { return restBases >= 15 ? 3u : restBases >= 8 ? 2u : restBases >= 3 ? 1u : 0u; }
+
+// One parameter group: analytic vs FD(h) with the FD(h/2) branch guard. Returns pass.
+static bool fixCompare(json &jsc, const std::string &scene, const std::string &group, const std::vector<double> &an,
+                       const std::vector<double> &f1, const std::vector<double> &f2, double res_h, double res_h2,
+                       double tol, bool key, bool gating) {
+    const int n = (int)an.size();
+    double gmax = 0;
+    for (double x : f1) gmax = std::max(gmax, std::fabs(x));  // from FD only (independent of the backward)
+    double num = 0, nf = 0, na = 0, dot = 0;
+    int excl = 0;
+    json per = json::array();
+    for (int i = 0; i < n; i++) {
+        const bool branch = std::fabs(f1[i] - f2[i]) > 0.02 * std::max(std::fabs(f1[i]), std::fabs(f2[i])) + 1e-4 * gmax + 2.0 * res_h2;
+        per.push_back({{"an", an[i]}, {"fd_h", f1[i]}, {"fd_h2", f2[i]}, {"inconclusive", branch}});
+        if (branch) { excl++; continue; }
+        num += (an[i] - f1[i]) * (an[i] - f1[i]); nf += f1[i] * f1[i]; na += an[i] * an[i]; dot += an[i] * f1[i];
+    }
+    const int inc = n - excl;
+    const double err = std::sqrt(num), floor_ = res_h * std::sqrt((double)std::max(inc, 1));
+    const double allowed = floor_ + tol * std::max(std::sqrt(nf), std::sqrt(na));
+    const double cosv = dot / std::sqrt(std::max(na * nf, 1e-30));
+    bool ok = err <= allowed && excl * 2 <= n;
+    bool signal = std::sqrt(nf) >= 10.0 * floor_;
+    if (key) ok = ok && excl == 0 && signal;
+    const char *status = !ok ? "FAIL" : excl ? "pass_partial" : "PASS";
+    fprintf(stderr, "  %-22s %-10s err %.2e allowed %.2e (floor %.2e) cos %.6f |an| %.3e |fd| %.3e inconcl %d/%d%s %s%s\n",
+            scene.c_str(), group.c_str(), err, allowed, floor_, cosv, std::sqrt(na), std::sqrt(nf), excl, n,
+            key ? " KEY" : "", gating ? status : "report", (gating && !ok) ? "" : "");
+    jsc[group] = {{"abs_err", err}, {"allowed", allowed}, {"fd_resolution_floor", floor_}, {"tol", tol}, {"cos", cosv},
+                  {"norm_an", std::sqrt(na)}, {"norm_fd", std::sqrt(nf)}, {"inconclusive", excl}, {"entries", n},
+                  {"key", key}, {"signal_ok", signal}, {"gating", gating}, {"status", gating ? status : "report"},
+                  {"entries_detail", per}};
+    return gating ? ok : true;
+}
+
+static double fixWeightSum(const std::vector<float> &w) { double s = 0; for (float x : w) s += std::fabs(x); return s; }
+static double fixRes(double wsum, double h) { return 4.0 * 5.96e-8 * wsum / (2.0 * h); }
+
+struct FixGroup { const char *name; std::vector<float> *p; int width; double h; };
+
+static std::vector<FixGroup> fixGroups(Gaussians &g, const FixScene &sc) {
+    return {{"means", &g.means, 3, sc.h_means}, {"log_scales", &g.scales, 3, 1e-3}, {"f_dc", &g.f_dc, 3, 1e-2},
+            {"f_rest", &g.f_rest, 3 * g.restBases, 1e-2}, {"opacity", &g.opacities, 1, 1e-2}};
+}
+
+// Avatar (kgs) path: LBS (identity bone) + kgs projection + monolithic rasterizer.
+static bool fixGradScene(json &js, const FixScene &sc, const Views &v, const KgsView &kv, double tol) {
+    const int N = (int)sc.g.N, HW = v.width * v.height, K = sc.g.restBases;
+    const unsigned deg = fixDegree(K), degUse = deg;
+    const float zs = 10.f;
+    float bgv[3] = {0.1f, 0.2f, 0.3f};
+    MTensor bg = gcopy(std::vector<float>(bgv, bgv + 3), {3});
+    std::vector<float> idb = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    MTensor b = gcopy(idb, {1, 12});
+    MTensor trw = gcopy(sc.rw, {v.height, v.width, 3});
+    auto evalL = [&](const Gaussians &gg) {
+        MTensor m = gcopy(gg.means, {N, 3}), s = gcopy(gg.scales, {N, 3}), q = gcopy(gg.quats, {N, 4});
+        MTensor dc = gcopy(gg.f_dc, {N, 3}), rest = gcopy(gg.f_rest, {N, K, 3}), op = gcopy(gg.opacities, {N});
+        MTensor si = gcopyi(gg.skin_idx, {N, 4}), sw = gcopy(gg.skin_w, {N, 4});
+        MTensor mp = gpu_zeros({N, 3}, DType::Float32), cp = gpu_zeros({N, 6}, DType::Float32);
+        kgs_lbs_forward(N, m, s, q, si, sw, b, mp, cp);
+        MTensor &img = kgs_avatar_forward(kv, 0, N, mp, cp, op, dc, rest, deg, degUse, bg, zs);
+        msplat_gpu_sync();
+        double L = 0;
+        for (int i = 0; i < 3 * HW; i++) if (sc.rw[i] != 0.f) L += (double)sc.rw[i] * img.data<float>()[i];
+        return L;
+    };
+    Gaussians g = sc.g;
+    MTensor m = gcopy(g.means, {N, 3}), s = gcopy(g.scales, {N, 3}), q = gcopy(g.quats, {N, 4});
+    MTensor dc = gcopy(g.f_dc, {N, 3}), rest = gcopy(g.f_rest, {N, K, 3}), op = gcopy(g.opacities, {N});
+    MTensor si = gcopyi(g.skin_idx, {N, 4}), sw = gcopy(g.skin_w, {N, 4});
+    MTensor mp = gpu_zeros({N, 3}, DType::Float32), cp = gpu_zeros({N, 6}, DType::Float32);
+    MTensor vxy = gpu_zeros({N, 2}, DType::Float32), vcon = gpu_zeros({N, 3}, DType::Float32), vop = gpu_zeros({N}, DType::Float32);
+    MTensor vcr = gpu_zeros({N, 3}, DType::Float32), vca = gpu_zeros({N, 3}, DType::Float32);
+    MTensor vmp = gpu_zeros({N, 3}, DType::Float32), vcp = gpu_zeros({N, 6}, DType::Float32);
+    MTensor vdc = gpu_zeros({N, 3}, DType::Float32), vrest = gpu_zeros({N, K, 3}, DType::Float32);
+    MTensor gm = gpu_zeros({N, 3}, DType::Float32), gs = gpu_zeros({N, 3}, DType::Float32), gq = gpu_zeros({N, 4}, DType::Float32);
+    kgs_lbs_forward(N, m, s, q, si, sw, b, mp, cp);
+    kgs_avatar_forward(kv, 0, N, mp, cp, op, dc, rest, deg, degUse, bg, zs);
+    kgs_raster_backward(bg, trw, vxy, vcon, vcr, vop);
+    kgs_project_backward(kv, N, mp, cp, rest, deg, degUse, vxy, vcon, vcr, vca, zs, vmp, vcp, vdc, vrest);
+    kgs_lbs_backward(N, m, s, q, si, sw, b, vmp, vcp, gm, gs, gq, nullptr);
+    msplat_gpu_sync();
+    MTensor *grads[5] = {&gm, &gs, &vdc, &vrest, &vop};
+    const double wsum = fixWeightSum(sc.rw);
+    bool ok = true;
+    json jsc;
+    auto groups = fixGroups(g, sc);
+    for (size_t k = 0; k < groups.size(); k++) {
+        auto &G = groups[k];
+        const int n = N * G.width;
+        std::vector<double> f1(n), f2(n), an(n);
+        for (int i = 0; i < n; i++) {
+            auto fd = [&](double h) {
+                float keep = (*G.p)[i];
+                (*G.p)[i] = keep + (float)h; double lp = evalL(g);
+                (*G.p)[i] = keep - (float)h; double lm = evalL(g);
+                (*G.p)[i] = keep;
+                return (lp - lm) / ((double)(keep + (float)h) - (double)(keep - (float)h));
+            };
+            f1[i] = fd(G.h); f2[i] = fd(0.5 * G.h); an[i] = grads[k]->data<float>()[i];
+        }
+        ok &= fixCompare(jsc, sc.name + " [kgs]", G.name, an, f1, f2, fixRes(wsum, G.h), fixRes(wsum, 0.5 * G.h), tol,
+                         sc.keys.count(G.name) > 0, true);
+    }
+    js["fix_kgs_" + sc.name] = jsc;
+    return ok;
+}
+
+// Static path: production msplat_train_step (all learning rates 0) with an L1-only loss against
+// gt = 0 on a mask. The loss gradient image (dumped v_rendered) is constant there, so the
+// reference is FD of sum(v_rendered * msplat_render). mode: "mono" (>= 400 tiles, monolithic),
+// "chunked" (< 400 tiles), "groups" (fixed intersection buffers small enough to force tile groups).
+static bool fixStaticScene(json &js, const FixScene &sc, const Views &v, const KgsView &kv, double tol,
+                           const std::string &mode, const std::string &dumpDir) {
+    const int N = (int)sc.g.N, H = v.height, W = v.width, HW = W * H, K = sc.g.restBases;
+    const unsigned deg = fixDegree(K);
+    float bgv[3] = {0.1f, 0.2f, 0.3f};
+    MTensor bg = gcopy(std::vector<float>(bgv, bgv + 3), {3});
+    MTensor gt = gpu_zeros({H, W, 3}, DType::UInt8);
+    MTensor mask = gpu_zeros({H, W}, DType::UInt8);
+    int64_t nmask = 0;
+    for (int i = 0; i < HW; i++)
+        if (sc.rw[3 * i] != 0.f || sc.rw[3 * i + 1] != 0.f || sc.rw[3 * i + 2] != 0.f) { mask.data<uint8_t>()[i] = 255; nmask++; }
+    MTensor win = gpu_zeros({11, 11}, DType::Float32);
+    MTensor vm = kv.viewmat, pm = kv.projmat;
+    float cam[3] = {kv.cam_pos[0], kv.cam_pos[1], kv.cam_pos[2]};
+    auto tb = std::make_tuple((W + 15) / 16, (H + 15) / 16, 1);
+    if (mode == "groups") msplat_set_isect_budget(64, 64);
+    uint64_t st0 = 0, gr0 = 0, st1 = 0, gr1 = 0; uint32_t mx = 0;
+    msplat_isect_group_stats(&st0, &gr0, &mx);
+    auto step = [&](const Gaussians &gg, float rest_lr, std::vector<float> *v_mean, std::vector<float> *v_scale,
+                    std::vector<float> *v_op, std::vector<float> *v_dc, std::vector<float> *v_rest, std::vector<float> *v_rend) {
+        MTensor m = gcopy(gg.means, {N, 3}), s = gcopy(gg.scales, {N, 3}), q = gcopy(gg.quats, {N, 4});
+        MTensor dc = gcopy(gg.f_dc, {N, 3}), rest = gcopy(gg.f_rest, {N, K, 3}), op = gcopy(gg.opacities, {N});
+        MTensor P[6] = {m, s, q, dc, rest, op}, EA[6], EAS[6];
+        for (int k = 0; k < 6; k++) { EA[k] = gpu_zeros(P[k].shape(), DType::Float32); EAS[k] = gpu_zeros(P[k].shape(), DType::Float32); }
+        float ss[6] = {0, 0, 0, 0, rest_lr, 0}, bc[6] = {1, 1, 1, 1, 1, 1};
+        msplat_train_step(N, m, s, 1.0f, q, vm, pm, kv.fx, kv.fy, kv.cx, kv.cy, H, W, tb, 0.01f, deg, deg, cam, dc, rest, op,
+                          bg, gt, mask, 1, win, 0.0f, 1.0f / (3.0f * (float)std::max<int64_t>(nmask, 1)), K, 6, P, EA, EAS, ss, bc,
+                          0.9f, 0.999f, 1e-15f, 0.f, 0.f, 1.f);
+        msplat_gpu_sync();
+        fs::create_directories(dumpDir);
+        msplat_dump_step_buffers(dumpDir.c_str());
+        auto rd = [&](const char *name, size_t n) {
+            std::vector<float> x(n);
+            FILE *f = fopen((dumpDir + "/" + name + ".bin").c_str(), "rb");
+            if (!f || fread(x.data(), 4, n, f) != n) throw std::runtime_error(std::string("dump read ") + name);
+            fclose(f);
+            return x;
+        };
+        if (v_mean) *v_mean = rd("v_mean3d", 3 * N);
+        if (v_scale) *v_scale = rd("v_scale", 3 * N);
+        if (v_op) *v_op = rd("v_opacity", N);
+        if (v_rend) *v_rend = rd("v_rendered", 3 * HW);
+        if (v_dc) { v_dc->resize(3 * N); for (int i = 0; i < 3 * N; i++) (*v_dc)[i] = EA[3].data<float>()[i] / 0.1f; }
+        if (v_rest) { v_rest->resize(3 * K * N); for (int i = 0; i < 3 * K * N; i++) (*v_rest)[i] = EA[4].data<float>()[i] / 0.1f; }
+    };
+    std::vector<float> gmn, gsc, gop, gdc, grs, vr;
+    Gaussians g = sc.g;
+    step(g, 0.f, &gmn, &gsc, &gop, &gdc, &grs, &vr);
+    msplat_isect_group_stats(&st1, &gr1, &mx);
+    auto evalL = [&](const Gaussians &gg) {
+        MTensor m = gcopy(gg.means, {N, 3}), s = gcopy(gg.scales, {N, 3}), q = gcopy(gg.quats, {N, 4});
+        MTensor dc = gcopy(gg.f_dc, {N, 3}), rest = gcopy(gg.f_rest, {N, K, 3}), op = gcopy(gg.opacities, {N});
+        MTensor img = msplat_render(N, m, s, 1.0f, q, vm, pm, kv.fx, kv.fy, kv.cx, kv.cy, H, W, tb, 0.01f, deg, deg, cam,
+                                    dc, rest, op, bg);
+        msplat_gpu_sync();
+        double L = 0;
+        for (int i = 0; i < 3 * HW; i++) if (vr[i] != 0.f) L += (double)vr[i] * img.data<float>()[i];
+        return L;
+    };
+    double wsum = fixWeightSum(vr);
+    bool ok = true;
+    json jsc;
+    const std::string tag = sc.name + " [static " + mode + "]";
+    jsc["mask_pixels"] = nmask;
+    if (mode == "groups") {
+        const uint64_t groups = gr1 - gr0, steps = st1 - st0;
+        jsc["tile_groups"] = groups; jsc["steps"] = steps;
+        fprintf(stderr, "  %-22s tile groups in the step: %llu\n", tag.c_str(), (unsigned long long)groups);
+        ok &= steps == 1 && groups >= 2;
+    }
+    std::vector<float> *grads[5] = {&gmn, &gsc, &gdc, &grs, &gop};
+    auto groups = fixGroups(g, sc);
+    for (size_t k = 0; k < groups.size(); k++) {
+        auto &G = groups[k];
+        const int n = N * G.width;
+        std::vector<double> f1(n), f2(n), an(n);
+        for (int i = 0; i < n; i++) {
+            auto fd = [&](double h) {
+                float keep = (*G.p)[i];
+                (*G.p)[i] = keep + (float)h; double lp = evalL(g);
+                (*G.p)[i] = keep - (float)h; double lm = evalL(g);
+                (*G.p)[i] = keep;
+                return (lp - lm) / ((double)(keep + (float)h) - (double)(keep - (float)h));
+            };
+            f1[i] = fd(G.h); f2[i] = fd(0.5 * G.h); an[i] = (*grads[k])[i];
+        }
+        const bool gating = !sc.static_report.count(G.name);
+        ok &= fixCompare(jsc, tag, G.name, an, f1, f2, fixRes(wsum, G.h), fixRes(wsum, 0.5 * G.h), tol,
+                         gating && sc.keys.count(G.name) > 0, gating);
+    }
+    if (sc.adam_probe) {
+        // same step with a non-zero rest-coefficient learning rate: the fused SH position term must
+        // read the coefficients before their in-kernel Adam update, so v_mean3d must not change
+        std::vector<float> gmn2;
+        step(sc.g, 1e-1f, &gmn2, nullptr, nullptr, nullptr, nullptr, nullptr);
+        double num = 0, den = 0;
+        for (int i = 0; i < 3 * N; i++) { num += (gmn2[i] - gmn[i]) * (gmn2[i] - gmn[i]); den += (double)gmn[i] * gmn[i]; }
+        const double rel = std::sqrt(num / std::max(den, 1e-30));
+        fprintf(stderr, "  %-22s adam-order probe: rel change of v_mean3d with rest lr 0.1: %.3e\n", tag.c_str(), rel);
+        jsc["adam_order_probe_rel_change"] = rel;
+        ok &= rel <= 1e-6;
+    }
+    if (mode == "groups") msplat_set_isect_budget(0, 0);
+    jsc["pass"] = ok;
+    js["fix_static_" + mode + "_" + sc.name] = jsc;
+    return ok;
+}
+
+static bool checkFixCapacity(json &js) {
+    // G0: small, one tile near the top-left; G1: large, ~180 tiles around the centre. Capacity
+    // 2 * 48 = 96 slots; every non-empty tile pads to >= 32 slots, so G0's tile and the first two
+    // of G1's tiles fit and the rest are dropped (row-major order: G0's tile comes first). The
+    // exact total (~180 one-entry lists) exceeds 96, so unclamped tile ranges would end past the
+    // packed buffers (the out-of-bounds read this fix closes).
+    Views v = toyCamera("");
+    KgsView kv = makeView(v);
+    FixScene sc;
+    sc.g.restBases = 3;
+    fixAdd(sc, v, 40, 40, 2.0, 0.005, 2.0, 0.6f, 0.4f, 0.2f);
+    fixAdd(sc, v, 256, 212, 2.25, 0.2, 1.5, 0.2f, 0.1f, 0.0f);
+    const int N = 2, W = v.width, HW = v.width * v.height;
+    Gaussians &g = sc.g;
+    std::vector<float> idb = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    MTensor b = gcopy(idb, {1, 12});
+    MTensor m = gcopy(g.means, {N, 3}), s = gcopy(g.scales, {N, 3}), q = gcopy(g.quats, {N, 4});
+    MTensor dc = gcopy(g.f_dc, {N, 3}), rest = gcopy(g.f_rest, {N, 3, 3}), op = gcopy(g.opacities, {N});
+    MTensor si = gcopyi(g.skin_idx, {N, 4}), sw = gcopy(g.skin_w, {N, 4});
+    MTensor mp = gpu_zeros({N, 3}, DType::Float32), cp = gpu_zeros({N, 6}, DType::Float32);
+    float bgv[3] = {0.1f, 0.2f, 0.3f};
+    MTensor bg = gcopy(std::vector<float>(bgv, bgv + 3), {3});
+    msplat_gpu_sync();
+    const KgsIsectStats before = kgs_isect_stats();
+    kgs_set_capacity_multiplier(48);
+    kgs_lbs_forward(N, m, s, q, si, sw, b, mp, cp);
+    MTensor &img = kgs_avatar_forward(kv, 0, N, mp, cp, op, dc, rest, 1, 1, bg, 10.f);
+    msplat_gpu_sync();
+    const KgsIsectStats st = kgs_isect_stats();
+    bool finite = true;
+    for (int i = 0; i < 3 * HW; i++) finite &= std::isfinite(img.data<float>()[i]);
+    auto px = [&](int j, int i, int c) { return img.data<float>()[3 * (i * W + j) + c]; };
+    double kept = 0, dropped = 0;
+    for (int c = 0; c < 3; c++) { kept = std::max(kept, (double)std::fabs(px(40, 40, c) - bgv[c])); dropped = std::max(dropped, (double)std::fabs(px(256, 212, c) - bgv[c])); }
+    MTensor vxy = gpu_zeros({N, 2}, DType::Float32), vcon = gpu_zeros({N, 3}, DType::Float32), vop = gpu_zeros({N}, DType::Float32);
+    MTensor vcr = gpu_zeros({N, 3}, DType::Float32);
+    std::vector<float> ones(3 * HW, 1.f);
+    MTensor tw = gcopy(ones, {v.height, v.width, 3});
+    kgs_raster_backward(bg, tw, vxy, vcon, vcr, vop);
+    msplat_gpu_sync();
+    bool gfinite = true;
+    for (int i = 0; i < N; i++) {
+        gfinite &= std::isfinite(vop.data<float>()[i]);
+        for (int k = 0; k < 2; k++) gfinite &= std::isfinite(vxy.data<float>()[2 * i + k]);
+        for (int k = 0; k < 3; k++) gfinite &= std::isfinite(vcr.data<float>()[3 * i + k]) && std::isfinite(vcon.data<float>()[3 * i + k]);
+    }
+    const uint32_t ndrop = st.dropped_tiles - before.dropped_tiles;
+    fprintf(stderr, "  capacity %lld, max tile range end %lld, dropped tiles %u (isect %u); kept-tile |px-bg| %.3g, "
+            "dropped-tile |px-bg| %.3g, G0 dL/dcolor %.3g\n", (long long)st.capacity, (long long)st.max_range_end, ndrop,
+            st.dropped_isect - before.dropped_isect, kept, dropped, (double)vcr.data<float>()[0]);
+    bool ok = report(js, "fix_capacity_range_end_minus_capacity", (double)(st.max_range_end - st.capacity), 0.0);
+    ok &= report(js, "fix_capacity_dropped_tiles_flagged", ndrop, 1, false);
+    ok &= report(js, "fix_capacity_image_finite", finite ? 1 : 0, 1, false);
+    ok &= report(js, "fix_capacity_grad_finite", gfinite ? 1 : 0, 1, false);
+    ok &= report(js, "fix_capacity_kept_tile_rendered_abs", kept, 0.05, false);
+    ok &= report(js, "fix_capacity_dropped_tile_is_background_abs", dropped, 0.0);
+    ok &= report(js, "fix_capacity_kept_gaussian_color_grad_abs", std::fabs(vcr.data<float>()[0]), 1e-3, false);
+    kgs_set_capacity_multiplier(4096);  // same scene with room: nothing dropped
+    kgs_avatar_forward(kv, 0, N, mp, cp, op, dc, rest, 1, 1, bg, 10.f);
+    msplat_gpu_sync();
+    const KgsIsectStats st2 = kgs_isect_stats();
+    ok &= report(js, "fix_capacity_roomy_dropped", (double)(st2.dropped_tiles - st.dropped_tiles), 0.0);
+    ok &= report(js, "fix_capacity_roomy_centre_rendered_abs", std::fabs(img.data<float>()[3 * (212 * W + 256)] - bgv[0]), 0.01, false);
+    kgs_set_capacity_multiplier(48);
+    return ok;
+}
+
+// Scenes on the given camera (pixel coordinates relative to the image centre).
+static std::vector<FixScene> fixScenes(const Views &v) {
+    const int W = v.width, HW = v.width * v.height, cj = v.width / 2, ci = v.height / 2;
+    std::vector<FixScene> out;
+    auto centreW = [&](FixScene &s, int j, int i) { s.rw.assign(3 * HW, 0.f); for (int c = 0; c < 3; c++) s.rw[3 * (i * W + j) + c] = 1.f + 0.5f * c; };
+    auto windowW = [&](FixScene &s, uint64_t seed) {
+        Rng R{seed};
+        s.rw.assign(3 * HW, 0.f);
+        for (int di = -3; di <= 3; di++) for (int dj = -3; dj <= 3; dj++)
+            for (int c = 0; c < 3; c++) s.rw[3 * ((ci + di) * W + cj + dj) + c] = (float)R.r(0.2, 1);
+    };
+    // (a) alpha cap: capped Gaussian (sigmoid(12) * ~1 > 0.999) in front / behind; control logit 6.5
+    for (int variant = 0; variant < 4; variant++) {
+        FixScene s;
+        s.g.restBases = 3;
+        const bool back = variant & 1, control = variant & 2;
+        const double capLogit = control ? 6.5 : 12.0;
+        s.name = std::string(back ? "clampback" : "clamp") + (control ? "_ctrl" : "");
+        if (!back) {
+            fixAdd(s, v, cj, ci, 2.20, 0.003, capLogit, 0.3f, -0.2f, 0.1f);
+            fixAdd(s, v, cj, ci, 2.35, 0.02, 1.0, -0.4f, 0.2f, 0.3f);
+        } else {
+            fixAdd(s, v, cj, ci, 2.20, 0.02, 1.0, -0.4f, 0.2f, 0.3f);
+            fixAdd(s, v, cj, ci, 2.35, 0.003, capLogit, 0.3f, -0.2f, 0.1f);
+        }
+        s.h_means = 1e-4;  // 0.016 px: keeps the capped pixel capped (sigma ~ 2e-4)
+        if (!control) s.keys = back ? std::set<std::string>{"f_dc", "opacity"} : std::set<std::string>{"f_dc"};
+        centreW(s, cj, ci);
+        out.push_back(s);
+    }
+    // (b) saturated output (colour ~ 2.2 > 1) and control (dc = 1)
+    for (int control = 0; control < 2; control++) {
+        FixScene s;
+        s.g.restBases = 3;
+        s.name = control ? "sat_ctrl" : "sat";
+        const float d = control ? 1.f : 6.f;
+        fixAdd(s, v, cj, ci, 2.20, 0.01, 1.4, d, d, d);
+        fixAdd(s, v, cj + 2, ci - 1, 2.35, 0.02, 1.0, 0.5f * d, 0.5f * d, 0.5f * d);
+        windowW(s, 31);
+        s.h_means = 1e-4;  // fewer pixels cross the saturation kink
+        if (!control) s.keys = {"f_dc", "opacity"};
+        s.static_report = {"means"};  // production project_pix_vjp drops the w row (23 §3.6): not this fix
+        out.push_back(s);
+    }
+    // (c) SH view direction -> position, degree 1 at the image centre and degree 3 off-centre;
+    // centre-pixel weight: the screen-space term vanishes at the peak, the SH term remains
+    for (int variant = 0; variant < 3; variant++) {
+        FixScene s;
+        const bool control = variant == 1, d3 = variant == 2;
+        s.g.restBases = d3 ? 15 : 3;
+        s.name = d3 ? "sh3" : control ? "sh_ctrl" : "sh";
+        // degree 3: off-centre (general view direction), on a tile corner so its footprint spans
+        // several tiles (>= 2 tile groups in the "groups" mode)
+        const int off = v.width >= 256 ? 64 : 16;
+        const int j = d3 ? 16 * ((cj + off) / 16) : cj, i = d3 ? 16 * ((ci - off) / 16) : ci;
+        fixAdd(s, v, j, i, 2.0, 0.01, 1.5, 0.f, 0.f, 0.f);
+        if (!control) {
+            Rng R{d3 ? 77ull : 55ull};
+            for (auto &x : s.g.f_rest) x = (float)R.r(-0.8, 0.8);
+            s.keys = {"means"};
+        }
+        s.adam_probe = d3;
+        centreW(s, j, i);
+        out.push_back(s);
+    }
+    return out;
+}
+
+static bool checkFix(json &js, const std::string &dumpDir) {
+    bool ok = true;
+    kgs_set_capacity_multiplier(4096);  // N <= 2: the legacy N*48 cannot hold the >= 32-slot tile lists
+    {
+        Views v = toyCamera("");
+        KgsView kv = makeView(v);
+        fprintf(stderr, "[check-fix] avatar (kgs) path, 512x424, monolithic rasterizer\n");
+        for (auto &s : fixScenes(v)) ok &= fixGradScene(js, s, v, kv, 2e-2);
+        fprintf(stderr, "[check-fix] static path, 512x424, monolithic rasterizer\n");
+        for (auto &s : fixScenes(v)) ok &= fixStaticScene(js, s, v, kv, 2e-2, "mono", dumpDir);
+        fprintf(stderr, "[check-fix] static path, 512x424, fixed intersection buffers (64 key / 64 output slots: tile groups)\n");
+        for (auto &s : fixScenes(v)) ok &= fixStaticScene(js, s, v, kv, 2e-2, "groups", dumpDir);
+    }
+    {
+        Views v = toyCamera("");
+        v.width = 128; v.height = 128; v.fx = 91.4; v.fy = 91.4; v.cx = 64.3; v.cy = 63.6;  // 64 tiles < 400: chunked
+        KgsView kv = makeView(v);
+        fprintf(stderr, "[check-fix] static path, 128x128 (64 tiles), chunked rasterizer\n");
+        for (auto &s : fixScenes(v)) ok &= fixStaticScene(js, s, v, kv, 2e-2, "chunked", dumpDir);
+    }
+    kgs_set_capacity_multiplier(48);
+    fprintf(stderr, "[check-fix] intersection capacity overflow (avatar path)\n");
+    ok &= checkFixCapacity(js);
+    return ok;
+}
+
+static int cmdCheckFix(const std::string &out) {
+    json js;
+    const std::string dump = (out.empty() ? std::string("/tmp/kgs_check_fix") : out) + "/dump";
+    bool ok = checkFix(js, dump);
+    js["all_pass"] = ok;
+    if (!out.empty()) { fs::create_directories(out); std::ofstream(out + "/check_fix.json") << js.dump(1) << "\n"; }
+    fprintf(stderr, "[check-fix] %s\n", ok ? "ALL PASS" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 static int cmdCheck(const std::string &out) {
     json js;
     fprintf(stderr, "[check] contract\n");
@@ -767,6 +1206,8 @@ static int cmdCheck(const std::string &out) {
     ok &= checkProductionBackward(js);
     fprintf(stderr, "[check] kgs render vs CPU-posed production render\n");
     ok &= checkCrossRender(js, out);
+    fprintf(stderr, "[check] engine fixes: alpha cap, saturate, SH view direction, capacity overflow\n");
+    ok &= checkFix(js, (out.empty() ? std::string("/tmp/kgs_check") : out) + "/fix_dump");
     js["all_pass"] = ok;
     if (!out.empty()) { fs::create_directories(out); std::ofstream(out + "/check.json") << js.dump(1) << "\n"; }
     fprintf(stderr, "[check] %s\n", ok ? "ALL PASS" : "FAILED");
@@ -1350,6 +1791,11 @@ static int cmdRender(const std::string &avatarDir, const std::string &viewsDir, 
                 ids[0], maxd, (double)diffpx / ((double)(repeat - 1) * H * Wd));
     }
     fprintf(stderr, "[render] %lld views -> %s_*.npy\n", (long long)n, prefix.c_str());
+    msplat_gpu_sync();
+    const KgsIsectStats ist = kgs_isect_stats();
+    if (ist.dropped_tiles)
+        fprintf(stderr, "[render] WARNING: intersection capacity exceeded: %u tiles (%u intersections) dropped (transparent)\n",
+                ist.dropped_tiles, ist.dropped_isect);
     return 0;
 }
 
@@ -1368,6 +1814,8 @@ int main(int argc, char **argv) {
     toy->add_option("--seed", seed);
     auto *chk = app.add_subcommand("check", "gradient / cross-render / contract checks");
     chk->add_option("--out", out);
+    auto *chkf = app.add_subcommand("check-fix", "targeted backward-branch and capacity-overflow checks only");
+    chkf->add_option("--out", out);
     std::string initMesh, frames;
     double tailFrac = 0;
     int colorFrames = 24, repeat = 0;
@@ -1412,6 +1860,7 @@ int main(int argc, char **argv) {
     try {
         if (*toy) return cmdToy(out, T, perBone, seed);
         if (*chk) return cmdCheck(out);
+        if (*chkf) return cmdCheckFix(out);
         if (*trn) {
             cfg.densify = !noDensify;
             return cmdTrain(views, pose, init, out, gt, cfg, testEvery, initFrames, initPoints, perturb, label, initMesh,

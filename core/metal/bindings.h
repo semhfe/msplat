@@ -38,6 +38,8 @@ extern "C" int msplat_last_tile_counts(const uint32_t **counts, int *num_points,
 // step; 0, 0 = legacy capacity 48·N. Views that do not fit run in tile groups (K = 1 only).
 extern "C" void msplat_set_isect_budget(int64_t key_slots, int64_t out_slots);
 extern "C" void msplat_isect_group_stats(uint64_t *steps, uint64_t *groups, uint32_t *max_groups);
+// Intersection capacity overflow, cumulative: out[0] = dropped tiles, out[1] = dropped intersections.
+extern "C" void msplat_isect_drop_counts(uint32_t out[2]);
 // Diagnostic: whole-view lists, backward run in these groups without rebuilds (order-matched test).
 extern "C" void msplat_set_isect_order_groups(int64_t key_slots, int64_t out_slots);
 // Diagnostic: fixed-buffer cache state (after msplat_gpu_sync()): forward/backward N, key/output slots.

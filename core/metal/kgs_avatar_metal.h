@@ -38,6 +38,14 @@ MTensor &kgs_avatar_forward(const KgsView &v, int color_mode, int num_points,
                             MTensor &background, float depth_scale);
 MTensor &kgs_last_radii();
 MTensor &kgs_last_final_Ts();
+
+// Intersection capacity = num_points * multiplier (default 48) on the legacy path.
+void kgs_set_capacity_multiplier(int64_t m);
+// Read after msplat_gpu_sync(). dropped_* are cumulative over the process (tiles whose packed
+// range did not fit are rendered transparent); max_range_end is the largest tile_bins range end
+// of the last build, never above capacity.
+struct KgsIsectStats { int64_t capacity = 0, max_range_end = 0; uint32_t dropped_tiles = 0, dropped_isect = 0; };
+KgsIsectStats kgs_isect_stats();
 MTensor &kgs_loss_sum();
 MTensor &kgs_rgb_v_rendered();
 
@@ -52,7 +60,7 @@ void kgs_raster_backward(MTensor &background, MTensor &v_rendered,
 // Projection backward (radii/conics of the last forward). Writes v_means_posed,
 // v_cov_posed, v_features_* for visible Gaussians; caller zero-fills.
 void kgs_project_backward(const KgsView &v, int num_points, MTensor &means_posed, MTensor &cov_posed,
-                          unsigned degree, unsigned degrees_to_use,
+                          MTensor &features_rest, unsigned degree, unsigned degrees_to_use,
                           MTensor &v_xy, MTensor &v_conic, MTensor &v_colors_rgb, MTensor &v_colors_aux,
                           float depth_scale,
                           MTensor &v_means_posed, MTensor &v_cov_posed,

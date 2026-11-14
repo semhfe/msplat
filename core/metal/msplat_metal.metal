@@ -775,6 +775,41 @@ void sh_coeffs_to_color_vjp(
     }
 }
 
+// Gradient of the degree 1..3 SH basis polynomials of sh_coeffs_to_color w.r.t. the (unit) view
+// direction components (x, y, z), treated as free variables. b = 0..14 indexes rest bases.
+inline float3 sh_rest_basis_grad(uint b, float3 d) {
+    const float x = d.x, y = d.y, z = d.z;
+    switch (b) {
+        case 0:  return float3(0.f, -SH_C1, 0.f);
+        case 1:  return float3(0.f, 0.f, SH_C1);
+        case 2:  return float3(-SH_C1, 0.f, 0.f);
+        case 3:  return SH_C2[0] * float3(y, x, 0.f);
+        case 4:  return SH_C2[1] * float3(0.f, z, y);
+        case 5:  return SH_C2[2] * float3(-2.f * x, -2.f * y, 4.f * z);
+        case 6:  return SH_C2[3] * float3(z, 0.f, x);
+        case 7:  return SH_C2[4] * float3(2.f * x, -2.f * y, 0.f);
+        case 8:  return SH_C3[0] * float3(6.f * x * y, 3.f * x * x - 3.f * y * y, 0.f);
+        case 9:  return SH_C3[1] * float3(y * z, x * z, x * y);
+        case 10: return SH_C3[2] * float3(-2.f * x * y, 4.f * z * z - x * x - 3.f * y * y, 8.f * y * z);
+        case 11: return SH_C3[3] * float3(-6.f * x * z, -6.f * y * z, 6.f * z * z - 3.f * x * x - 3.f * y * y);
+        case 12: return SH_C3[4] * float3(4.f * z * z - 3.f * x * x - y * y, -2.f * x * y, 8.f * x * z);
+        case 13: return SH_C3[5] * float3(2.f * x * z, -2.f * y * z, x * x - y * y);
+        case 14: return SH_C3[6] * float3(3.f * x * x - 3.f * y * y, -6.f * x * y, 0.f);
+    }
+    return float3(0.f);
+}
+
+// d(colour)/d(position) contracted with the colour gradient, through viewdir = normalize(p - cam).
+// wb[b] = dot(v_color, rest coefficients of basis b); nb = number of rest bases in use (<= 15).
+inline float3 sh_view_dir_vjp_pos(uint nb, float3 p_minus_cam, thread const float* wb) {
+    const float len = length(p_minus_cam);
+    if (!(len > 0.f)) return float3(0.f);
+    const float3 d = p_minus_cam / len;
+    float3 vd = float3(0.f);
+    for (uint b = 0; b < nb; ++b) vd += wb[b] * sh_rest_basis_grad(b, d);
+    return (vd - d * dot(d, vd)) / len;
+}
+
 kernel void compute_sh_forward_kernel(
     constant uint& num_points,
     constant uint& degree,
@@ -945,6 +980,7 @@ kernel void rasterize_backward_kernel(
     device atomic_float* v_rgb, // float3
     device atomic_float* v_opacity,
     constant uint2& tile_range,  // tile group [x, y)
+    constant float* out_img,     // forward output (saturated); d saturate / dx = 0 where it is 0 or 1
     uint3 gp [[thread_position_in_grid]],
     uint3 blockIdx [[threadgroup_position_in_grid]],
     uint tr [[thread_index_in_threadgroup]],
@@ -985,8 +1021,12 @@ kernel void rasterize_backward_kernel(
     threadgroup float3 conic_batch[RAST_BLOCK_SIZE];
     threadgroup float3 rgbs_batch[RAST_BLOCK_SIZE];
 
-    // df/d_out for this pixel
-    const float3 v_out = read_packed_float3(v_output, pix_id);
+    // df/d_out for this pixel; the forward output is saturate()d, so channels at 0 or 1 pass no gradient
+    float3 v_out = read_packed_float3(v_output, pix_id);
+    {
+        const float3 o = read_packed_float3(out_img, pix_id);
+        v_out = select(v_out, float3(0.f), (o >= 1.f) | (o <= 0.f));
+    }
     // Hoist loop-invariant background load and T_final * bg product
     const float3 bg = {background[0], background[1], background[2]};
     const float3 T_final_bg = T_final * bg;
@@ -1056,6 +1096,7 @@ kernel void rasterize_backward_kernel(
             float opac;
             float2 delta;
             float vis;
+            bool clamped = false;  // forward alpha = min(0.999, opac*vis) hit the cap
             if(valid){
                 opac = b_xy_opac.z;
                 delta = {b_xy_opac.x - px, b_xy_opac.y - py};
@@ -1066,7 +1107,9 @@ kernel void rasterize_backward_kernel(
                     valid = 0;
                 } else {
                     vis = exp(-sigma);
-                    alpha = min(0.999f, opac * vis);
+                    const float raw_alpha = opac * vis;
+                    alpha = min(0.999f, raw_alpha);
+                    clamped = raw_alpha >= 0.999f;
                     if (alpha < 1.f / 255.f) {
                         valid = 0;
                     }
@@ -1082,9 +1125,9 @@ kernel void rasterize_backward_kernel(
             float2 v_xy_local = {0.f, 0.f};
             float v_opacity_local = 0.f;
             //initialize everything to 0, only set if the lane is valid
-            if(valid && alpha<0.999f){
-                // compute the current T for this gaussian
-                // alpha = opac * vis (guaranteed since alpha < 0.99 = min cap)
+            if(valid){
+                // compute the current T for this gaussian (forward used this same alpha,
+                // including the 0.999 cap, so T and the colour buffer stay consistent)
                 float ra = 1.f / (1.f - alpha);
                 T *= ra;
                 const float fac = alpha * T;
@@ -1098,8 +1141,9 @@ kernel void rasterize_backward_kernel(
                 // update the running sum
                 buffer = fma(rgb, fac, buffer);
 
-                // v_sigma = d(loss)/d(sigma) = -alpha * v_alpha
-                const float v_sigma = -alpha * v_alpha;
+                // v_sigma = d(loss)/d(sigma) = -alpha * v_alpha; alpha is constant (0.999) when
+                // capped, so the geometry/opacity terms vanish (colour and T terms remain)
+                const float v_sigma = clamped ? 0.f : -alpha * v_alpha;
                 v_conic_local = (0.5f * v_sigma) * float3(delta.x * delta.x,
                                                            delta.x * delta.y,
                                                            delta.y * delta.y);
@@ -1977,6 +2021,22 @@ kernel void project_and_sh_backward_kernel(
         return;
     }
 
+    // View-direction term of d(colour)/d(position). Uses the rest coefficients BEFORE the
+    // Adam updates below touch them; adds into v_mean3d written above.
+    if (degrees_to_use >= 1) {
+        uint nb = degrees_to_use >= 3 ? 15u : (degrees_to_use == 2 ? 8u : 3u);
+        nb = min(nb, num_bases - 1u);
+        float wb[15];
+        for (uint b = 0; b < nb; ++b) {
+            uint i = rest_idx + b * 3;
+            wb[b] = vc[0] * features_rest[i] + vc[1] * features_rest[i + 1] + vc[2] * features_rest[i + 2];
+        }
+        float3 vsh = sh_view_dir_vjp_pos(nb, p_world - cam_pos, wb);
+        if (finite_bits3(vsh)) {
+            write_packed_float3(v_mean3d, idx, read_packed_float3(v_mean3d, idx) + vsh);
+        }
+    }
+
     // DC: grad = SH_C0 * v_colors[c]
     for (int c = 0; c < 3; c++) {
         float g = SH_C0 * vc[c];
@@ -2415,7 +2475,10 @@ kernel void prefix_sum_tiles_kernel(
 
             exact_offsets[t] = ex;
             sort_offsets[t] = pd;
-            write_packed_int2(tile_bins, t, int2(int(ex), int(ex + val)));
+            // The rasterizers read packed_*[range] without a bounds check. A tile whose range
+            // reaches past the packed buffers is dropped whole by hybrid_sort_pack (region_ok);
+            // clamp its range to `capacity` so the rasterizers never read beyond the buffers.
+            write_packed_int2(tile_bins, t, int2(int(min(ex, capacity)), int(min(ex + val, capacity))));
         }
 
         // Thread 1023 has the last exclusive prefix and the last value
@@ -2522,6 +2585,11 @@ kernel void hybrid_sort_pack_kernel(
     // together — no barrier divergence. No-op on healthy scenes.
     bool region_ok = (sort_offsets[tg_id + 1] <= key_capacity) && (dst + count <= capacity);
     if (!region_ok) {
+        // counters (cumulative, never reset): 16 = dropped tiles, 17 = dropped intersections
+        if (tid == 0) {
+            atomic_fetch_add_explicit(nan_counts + 16, 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(nan_counts + 17, count, memory_order_relaxed);
+        }
         for (uint i = tid; i < count; i += HYBRID_SORT_TG_THREADS) {
             uint d = dst + i;
             if (d < capacity) {
@@ -3197,6 +3265,7 @@ kernel void rasterize_backward_chunked_kernel(
     device atomic_float* v_opacity,
     constant uint& chunk_size,
     constant uint& K_max,
+    constant float* out_img,        // forward output (saturated); d saturate / dx = 0 where it is 0 or 1
     uint3 gp [[thread_position_in_grid]],
     uint3 blockIdx [[threadgroup_position_in_grid]],
     uint tr [[thread_index_in_threadgroup]],
@@ -3231,7 +3300,11 @@ kernel void rasterize_backward_chunked_kernel(
     float T_final = final_Ts[pix_id];
     const float3 bg = {background[0], background[1], background[2]};
     const float3 T_final_bg = T_final * bg;
-    const float3 v_out = read_packed_float3(v_output, pix_id);
+    float3 v_out = read_packed_float3(v_output, pix_id);
+    {
+        const float3 o = read_packed_float3(out_img, pix_id);
+        v_out = select(v_out, float3(0.f), (o >= 1.f) | (o <= 0.f));
+    }
 
     const int bin_final = inside ? chunk_final_idx[chunk_offset] : -1;
 
@@ -3240,8 +3313,11 @@ kernel void rasterize_backward_chunked_kernel(
     int chunk_start = full_range.x + (int)(k * chunk_size);
     int chunk_end = min(full_range.x + (int)((k + 1) * chunk_size), full_range.y);
 
-    if (chunk_start >= chunk_end || bin_final < chunk_start) {
-        return; // empty chunk or no contributors
+    // Uniform per threadgroup only: pixels without contributors in this chunk (bin_final <
+    // chunk_start) stay in for the barriers and SIMD reductions below and are masked by
+    // `batch_end - t > bin_final`. (A per-pixel return here left warp_max_finals unwritten.)
+    if (chunk_start >= chunk_end) {
+        return; // empty chunk
     }
 
     const int num_batches = (chunk_end - chunk_start + RAST_BLOCK_SIZE - 1) / RAST_BLOCK_SIZE;
@@ -3302,6 +3378,7 @@ kernel void rasterize_backward_chunked_kernel(
             float opac;
             float2 delta;
             float vis;
+            bool clamped = false;  // forward alpha = min(0.999, opac*vis) hit the cap
             if (valid) {
                 opac = b_xy_opac.z;
                 delta = {b_xy_opac.x - px, b_xy_opac.y - py};
@@ -3312,7 +3389,9 @@ kernel void rasterize_backward_chunked_kernel(
                     valid = 0;
                 } else {
                     vis = exp(-sigma);
-                    alpha = min(0.999f, opac * vis);
+                    const float raw_alpha = opac * vis;
+                    alpha = min(0.999f, raw_alpha);
+                    clamped = raw_alpha >= 0.999f;
                     if (alpha < 1.f / 255.f) valid = 0;
                 }
             }
@@ -3324,7 +3403,7 @@ kernel void rasterize_backward_chunked_kernel(
             float2 v_xy_local = {0.f, 0.f};
             float v_opacity_local = 0.f;
 
-            if (valid && alpha < 0.999f) {
+            if (valid) {
                 float ra = 1.f / (1.f - alpha);
                 T *= ra;
                 const float fac = alpha * T;
@@ -3335,7 +3414,8 @@ kernel void rasterize_backward_chunked_kernel(
                 v_alpha += dot(fma(rgb, T, fma(-buffer, ra, -ra * T_final_bg)), v_out);
                 buffer = fma(rgb, fac, buffer);
 
-                const float v_sigma = -alpha * v_alpha;
+                // alpha is constant (0.999) when capped: geometry/opacity terms vanish
+                const float v_sigma = clamped ? 0.f : -alpha * v_alpha;
                 v_conic_local = (0.5f * v_sigma) * float3(delta.x * delta.x,
                                                            delta.x * delta.y,
                                                            delta.y * delta.y);
@@ -4307,6 +4387,7 @@ kernel void kgs_project_cov_backward_kernel(
     device float* v_cov_posed,
     device float* v_features_dc,
     device float* v_features_rest,
+    constant float* features_rest,   // current SH rest coefficients [N, K, 3] (view-direction term)
     uint idx [[thread_position_in_grid]]
 ) {
     if (idx >= (uint)num_points || radii[idx] <= 0) return;
@@ -4351,4 +4432,11 @@ kernel void kgs_project_cov_backward_kernel(
     nb = min(nb, num_bases - 1);
     for (uint bb = 0; bb < nb; ++bb)
         for (int ch = 0; ch < 3; ++ch) v_features_rest[rest + bb * 3 + ch] = basis[bb] * vcol[ch];
+    // d(colour)/d(position) through the view direction (v_means_posed already holds the other terms)
+    float wb[15];
+    for (uint bb = 0; bb < nb; ++bb)
+        wb[bb] = vcol.x * features_rest[rest + bb * 3] + vcol.y * features_rest[rest + bb * 3 + 1] +
+                 vcol.z * features_rest[rest + bb * 3 + 2];
+    float3 vsh = sh_view_dir_vjp_pos(nb, p_world - cam_pos, wb);
+    if (finite_bits3(vsh)) write_packed_float3(v_means_posed, idx, read_packed_float3(v_means_posed, idx) + vsh);
 }

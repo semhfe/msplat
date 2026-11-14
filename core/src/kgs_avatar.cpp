@@ -147,7 +147,7 @@ void Trainer::step(int it) {
     kgs_raster_backward(bg_rgb, kgs_rgb_v_rendered(), v_xy, v_conic, v_col_rgb, v_opac);
 
     // ---- geometry backward ----
-    kgs_project_backward(view, N, mp, cp, deg, degUse, v_xy, v_conic, v_col_rgb, v_col_aux, cfg.depth_scale,
+    kgs_project_backward(view, N, mp, cp, frest, deg, degUse, v_xy, v_conic, v_col_rgb, v_col_aux, cfg.depth_scale,
                          v_mp, v_cp, v_dc, v_rest);
     kgs_lbs_backward(N, means, scales, quats, skin_idx, skin_w, bones_gpu, v_mp, v_cp, g_means, g_scales, g_quats, nullptr);
 
@@ -180,6 +180,8 @@ void Trainer::step(int it) {
 }
 
 void Trainer::train() {
+    msplat_gpu_sync();
+    const KgsIsectStats st0 = kgs_isect_stats();
     const int until = cfg.densify_until < 0 ? cfg.iters / 2 : cfg.densify_until;
     for (int it = 1; it <= cfg.iters; it++) {
         step(it);
@@ -188,6 +190,12 @@ void Trainer::train() {
         if (cfg.log_every > 0 && (it % cfg.log_every == 0 || it == 1))
             fprintf(stderr, "[kgs] it=%d N=%d rgb_loss=%.5f aux_loss=%.5f\n", it, N, lastLoss, lastAux);
     }
+    msplat_gpu_sync();
+    const KgsIsectStats st = kgs_isect_stats();
+    if (st.dropped_tiles != st0.dropped_tiles)
+        fprintf(stderr, "[kgs] WARNING: intersection capacity exceeded: %u tiles (%u intersections) were dropped "
+                        "(rendered transparent) during training\n", st.dropped_tiles - st0.dropped_tiles,
+                st.dropped_isect - st0.dropped_isect);
 }
 
 Gaussians Trainer::download() const {

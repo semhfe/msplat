@@ -15,6 +15,7 @@
 // Cumulative GPU-side NaN-gate counters (msplat_metal.mm). Slots:
 // 0=v_mean3d 1=v_scale 2=v_quat 3=v_colors(SH) 4=spare 5=v_opacity 6=v_rendered 7=spare
 extern "C" void msplat_grad_nan_counts(uint32_t out[16]);
+extern "C" void msplat_isect_drop_counts(uint32_t out[2]);
 
 namespace fs = std::filesystem;
 
@@ -622,6 +623,14 @@ void Model::mcmcAfterTrain(int step) {
                       << " rastnan=" << d[15]
                       << " ssimwin=" << d[4] << std::endl;
         }
+        // Intersection capacity overflow since the previous pass (tiles rendered transparent)
+        uint32_t dc[2] = {0, 0};
+        msplat_isect_drop_counts(dc);
+        static uint32_t dc_last[2] = {0, 0};
+        if (dc[0] != dc_last[0])
+            std::cout << "MCMC isectdrop step=" << step << " tiles=" << (dc[0] - dc_last[0])
+                      << " isect=" << (dc[1] - dc_last[1]) << std::endl;
+        dc_last[0] = dc[0]; dc_last[1] = dc[1];
         // Zombie-gate breakdown: which projection output (or pack attribute)
         // was nonfinite. Names the guilty computation for a surgical fix.
         if (d[7] || d[13]) {

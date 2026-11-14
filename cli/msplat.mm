@@ -573,6 +573,15 @@ int main(int argc, char *argv[]) {
                       << " extra tile-group passes, max " << gMax << " groups in one step" << std::endl;
         }
 
+        {   // intersection capacity overflow over the whole run (the MCMC log samples only some steps)
+            msplat_gpu_sync();
+            uint32_t dc[2] = {0, 0};
+            msplat_isect_drop_counts(dc);
+            if (dc[0])
+                std::cout << "[isect] WARNING: intersection capacity exceeded during training: " << dc[0]
+                          << " tiles (" << dc[1] << " intersections) dropped (rendered transparent)" << std::endl;
+        }
+
         // Stamp the step actually reached (early stop may end before numIters).
         int finalStep = stoppedAt ? (int)stoppedAt : numIters;
 

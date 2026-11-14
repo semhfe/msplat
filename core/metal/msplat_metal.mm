@@ -598,7 +598,7 @@ struct FusedTensorCache {
             loss_sum = mtensor_empty(dev, {1}, DType::Float32);
         }
         if (!grad_nan_counts.defined()) {
-            grad_nan_counts = mtensor_zeros(dev, {16}, DType::Int32);
+            grad_nan_counts = mtensor_zeros(dev, {32}, DType::Int32);
         }
     }
 
@@ -645,6 +645,15 @@ extern "C" void msplat_grad_nan_counts(uint32_t out[16]) {
         return;
     }
     std::memcpy(out, g_tcache.grad_nan_counts.data<int32_t>(), 16 * sizeof(uint32_t));
+}
+
+// Intersection capacity overflow (cumulative): out[0] = dropped tiles, out[1] = dropped
+// intersections. Dropped tiles are rendered transparent. Call after a GPU sync.
+extern "C" void msplat_isect_drop_counts(uint32_t out[2]) {
+    out[0] = out[1] = 0;
+    if (!g_tcache.grad_nan_counts.defined()) return;
+    out[0] = (uint32_t)g_tcache.grad_nan_counts.data<int32_t>()[16];
+    out[1] = (uint32_t)g_tcache.grad_nan_counts.data<int32_t>()[17];
 }
 
 // Diagnostic (CLI MSPLAT_ISECT_LOG): per-tile intersection counts of the last forward
@@ -1374,6 +1383,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_BUF(enc, final_idx, 9); ENC_BUF(enc, v_rendered, 10);
             ENC_BUF(enc, v_xy, 11); ENC_BUF(enc, v_conic, 12);
             ENC_BUF(enc, v_colors_rast, 13); ENC_BUF(enc, v_opacity, 14);
+            ENC_BUF(enc, out_img, 16);  // saturate() derivative mask
             [enc dispatchThreadgroups:num_tg threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
         } else {
             // Chunked backward
@@ -1405,6 +1415,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_BUF(enc, v_xy, 14); ENC_BUF(enc, v_conic, 15);
             ENC_BUF(enc, v_colors_rast, 16); ENC_BUF(enc, v_opacity, 17);
             ENC_SCALAR(enc, BWD_CHUNK_SIZE, 18); ENC_SCALAR(enc, bwd_K_max, 19);
+            ENC_BUF(enc, out_img, 20);  // saturate() derivative mask
             [enc dispatchThreadgroups:MTLSizeMake(tile_x, tile_y, bwd_K_max) threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
         }
     };
@@ -1969,6 +1980,24 @@ MTensor &kgs_avatar_forward(const KgsView &v, int color_mode, int num_points,
 
 MTensor &kgs_last_radii() { return g_tcache.radii_out; }
 MTensor &kgs_last_final_Ts() { return g_tcache.final_Ts; }
+
+void kgs_set_capacity_multiplier(int64_t m) { g_tcache.capacity_multiplier = m; }
+
+KgsIsectStats kgs_isect_stats() {
+    KgsIsectStats st;
+    st.capacity = g_tcache.capacity;
+    if (g_tcache.grad_nan_counts.defined()) {
+        const int32_t *c = g_tcache.grad_nan_counts.data<int32_t>();
+        st.dropped_tiles = (uint32_t)c[16];
+        st.dropped_isect = (uint32_t)c[17];
+    }
+    if (g_tcache.tile_bins.defined()) {
+        const int32_t *tb = g_tcache.tile_bins.data<int32_t>();
+        for (int64_t t = 0; t < std::min<int64_t>(g_tcache.num_tiles, g_tcache.tile_bins.numel() / 2); t++)
+            st.max_range_end = std::max<int64_t>(st.max_range_end, tb[2 * t + 1]);
+    }
+    return st;
+}
 MTensor &kgs_loss_sum() { return g_tcache.loss_sum; }
 MTensor &kgs_rgb_v_rendered() { return g_tcache.v_rendered; }
 
@@ -2029,13 +2058,14 @@ void kgs_raster_backward(MTensor &background, MTensor &v_rendered,
         ENC_BUF(enc, g_tcache.final_idx, 9); ENC_BUF(enc, v_rendered, 10);
         ENC_BUF(enc, v_xy, 11); ENC_BUF(enc, v_conic, 12);
         ENC_BUF(enc, v_colors, 13); ENC_BUF(enc, v_opacity, 14);
+        ENC_BUF(enc, g_tcache.out_img, 16);  // output of the forward this backward belongs to (saturate mask)
         [enc dispatchThreadgroups:MTLSizeMake((W + RAST_BLOCK_X - 1) / RAST_BLOCK_X, (H + RAST_BLOCK_Y - 1) / RAST_BLOCK_Y, 1)
             threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
     });
 }
 
 void kgs_project_backward(const KgsView &v, int num_points, MTensor &means_posed, MTensor &cov_posed,
-                          unsigned degree, unsigned degrees_to_use,
+                          MTensor &features_rest, unsigned degree, unsigned degrees_to_use,
                           MTensor &v_xy, MTensor &v_conic, MTensor &v_colors_rgb, MTensor &v_colors_aux,
                           float depth_scale,
                           MTensor &v_means_posed, MTensor &v_cov_posed,
@@ -2060,6 +2090,7 @@ void kgs_project_backward(const KgsView &v, int num_points, MTensor &means_posed
         ENC_SCALAR(enc, depth_scale, 16);
         ENC_BUF(enc, v_means_posed, 17); ENC_BUF(enc, v_cov_posed, 18);
         ENC_BUF(enc, v_features_dc, 19); ENC_BUF(enc, v_features_rest, 20);
+        ENC_BUF(enc, features_rest, 21);
         kgs_dispatch1d(enc, ctx->kgs_project_cov_backward_kernel_cpso, (uint32_t)np);
     });
 }
@@ -2069,7 +2100,7 @@ void kgs_adam(MTensor &param, MTensor &grad, MTensor &exp_avg, MTensor &exp_avg_
     uint32_t n = (uint32_t)param.numel();
     if (n == 0) return;
     if (!g_tcache.grad_nan_counts.defined())
-        g_tcache.grad_nan_counts = mtensor_zeros(get_global_context()->device, {16}, DType::Int32);
+        g_tcache.grad_nan_counts = mtensor_zeros(get_global_context()->device, {32}, DType::Int32);
     kgs_encode([&](MetalContext *ctx, id<MTLComputeCommandEncoder> enc) {
         [enc setComputePipelineState:ctx->fused_adam_kernel_cpso];
         ENC_BUF(enc, param, 0); ENC_BUF(enc, grad, 1); ENC_BUF(enc, exp_avg, 2); ENC_BUF(enc, exp_avg_sq, 3);
