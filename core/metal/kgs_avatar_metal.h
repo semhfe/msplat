@@ -16,6 +16,9 @@ struct KgsView {
 };
 
 void kgs_fill_zero(MTensor &t);
+// Releases the Metal buffer of t. MTensor::reset() only releases inside Objective-C++ translation units, so C++
+// callers (kgs_avatar.cpp) must free through this (Codex yuz-e2-tasarim #15: every densify round leaked its buffers).
+void kgs_release(MTensor &t);
 
 // Posed means [N,3] and covariances [N,6] from canonical params + skinning.
 void kgs_lbs_forward(int num_points, MTensor &means, MTensor &scales, MTensor &quats,

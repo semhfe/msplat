@@ -1,3 +1,4 @@
+#include <cstdlib>
 // KineticGS avatar trainer: canonical Gaussians + LBS, trained from one fixed
 // Kinect view per frame (contract §9) with masked RGB, alpha and depth losses.
 #include "kgs_avatar.hpp"
@@ -46,8 +47,8 @@ Trainer::Trainer(const Skeleton &s, const Gaussians &init, const KgsView &v, con
 void Trainer::upload(const Gaussians &g) {
     if (g.N <= 0) throw std::runtime_error("avatar has no Gaussians (all pruned or empty init)");
     msplat_gpu_sync();
-    for (MTensor *t : {&means, &scales, &quats, &fdc, &frest, &opac, &skin_idx, &skin_w}) t->reset();
-    for (int i = 0; i < 6; i++) { m_[i].reset(); v_[i].reset(); }
+    for (MTensor *t : {&means, &scales, &quats, &fdc, &frest, &opac, &skin_idx, &skin_w}) kgs_release(*t);
+    for (int i = 0; i < 6; i++) { kgs_release(m_[i]); kgs_release(v_[i]); }
     N = (int)g.N;
     restBases = g.restBases;
     means = gpuCopy(g.means.data(), {N, 3}, DType::Float32);
@@ -69,11 +70,12 @@ void Trainer::upload(const Gaussians &g) {
     allocWork();
     grad_accum.assign(N, 0.0);
     grad_count.assign(N, 0);
+    max_radii.assign(N, 0);
 }
 
 void Trainer::allocWork() {
     for (MTensor *t : {&mp, &cp, &v_xy, &v_conic, &v_opac, &v_col_rgb, &v_col_aux, &v_mp, &v_cp, &v_dc, &v_rest,
-                       &g_means, &g_scales, &g_quats}) t->reset();
+                       &g_means, &g_scales, &g_quats}) kgs_release(*t);
     mp = gpu_zeros({N, 3}, DType::Float32);
     cp = gpu_zeros({N, 6}, DType::Float32);
     v_xy = gpu_zeros({N, 2}, DType::Float32);
@@ -95,9 +97,31 @@ static unsigned degreeOf(int restBases) {
     return b <= 1 ? 0 : b <= 4 ? 1 : b <= 9 ? 2 : 3;
 }
 
+void Trainer::setCam(const CamCPU &c) {  // GPU must be idle (after msplat_gpu_sync)
+    view.fx = c.fx; view.fy = c.fy; view.cx = c.cx; view.cy = c.cy;
+    memcpy(view.viewmat.data_ptr(), c.viewmat, sizeof(c.viewmat));
+    memcpy(view.projmat.data_ptr(), c.projmat, sizeof(c.projmat));
+    for (int i = 0; i < 3; i++) view.cam_pos[i] = c.cam_pos[i];
+}
+
 void Trainer::step(int it) {
     if (train_ids.empty()) throw std::runtime_error("no training frames");
-    const Frame &F = frames[train_ids[(size_t)(urand(rng_frames) * train_ids.size()) % train_ids.size()]];
+    int fid;
+    if (cfg.epoch_sampling) {
+        if (epoch_pos >= epoch_order.size()) {
+            epoch_order = train_ids;
+            for (size_t i = epoch_order.size(); i > 1; i--)
+                std::swap(epoch_order[i - 1], epoch_order[(size_t)(urand(rng_frames) * i) % i]);
+            epoch_pos = 0;
+        }
+        fid = epoch_order[epoch_pos++];
+    } else {
+        fid = train_ids[(size_t)(urand(rng_frames) * train_ids.size()) % train_ids.size()];
+    }
+    if (loader) loader(fid, scratch);
+    const Frame &F = loader ? scratch : frames[fid];
+    if (F.has_cam) setCam(F.cam);
+    const bool hasDepth = !F.depth.empty(), hasMask = !F.mask_cpu.empty();
     const int H = view.height, W = view.width;
     const unsigned deg = degreeOf(restBases);
     const unsigned degUse = std::min<unsigned>({deg, (unsigned)cfg.sh_degree, (unsigned)(it / std::max(1, cfg.sh_interval))});
@@ -116,16 +140,18 @@ void Trainer::step(int it) {
         memset(g, 0, v_aux_img.nbytes());
         const double inv_all = 1.0 / ((double)H * W);
         int64_t nd = 0;
-        for (int i = 0; i < H * W; i++) nd += (F.mask_cpu[i] && F.depth[i] > 0) ? 1 : 0;
+        if (hasDepth) for (int i = 0; i < H * W; i++) nd += (F.mask_cpu[i] && F.depth[i] > 0) ? 1 : 0;
         const double inv_d = nd > 0 ? 1.0 / nd : 0.0;
         double lm = 0, ld = 0;
         for (int i = 0; i < H * W; i++) {
             const float alpha = a[3 * i + 1];
-            const float m = F.mask_cpu[i] ? 1.f : 0.f;
-            const float r = alpha - m;
-            lm += std::fabs(r);
-            g[3 * i + 1] = (float)(cfg.w_mask * inv_all * (r > 0 ? 1 : (r < 0 ? -1 : 0)));
-            if (F.mask_cpu[i] && F.depth[i] > 0 && alpha > 0.05f) {
+            if (hasMask) {
+                const float m = F.mask_cpu[i] ? 1.f : 0.f;
+                const float r = alpha - m;
+                lm += std::fabs(r);
+                g[3 * i + 1] = (float)(cfg.w_mask * inv_all * (r > 0 ? 1 : (r < 0 ? -1 : 0)));
+            }
+            if (hasDepth && F.mask_cpu[i] && F.depth[i] > 0 && alpha > 0.05f) {
                 // normalized expected depth zbar = D / alpha, D = zs * channel0
                 const double D = cfg.depth_scale * a[3 * i];
                 const double zbar = D / alpha;
@@ -143,13 +169,90 @@ void Trainer::step(int it) {
     // ---- RGB pass ----
     MTensor gt = F.gt, mask = F.mask;
     kgs_avatar_forward(view, 0, N, mp, cp, opac, fdc, frest, deg, degUse, bg_rgb, cfg.depth_scale);
-    kgs_rgb_loss(gt, mask, 1, cfg.ssim_weight, 1.0f / (float)(std::max<int64_t>(F.mask_count, 1) * 3));
+    const bool full = cfg.rgb_full || !hasMask;
+    kgs_rgb_loss(gt, mask, full ? 0 : 1, cfg.ssim_weight,
+                 1.0f / (float)((full ? (int64_t)H * W : std::max<int64_t>(F.mask_count, 1)) * 3));
     kgs_raster_backward(bg_rgb, kgs_rgb_v_rendered(), v_xy, v_conic, v_col_rgb, v_opac);
 
     // ---- geometry backward ----
     kgs_project_backward(view, N, mp, cp, frest, deg, degUse, v_xy, v_conic, v_col_rgb, v_col_aux, cfg.depth_scale,
                          v_mp, v_cp, v_dc, v_rest);
-    kgs_lbs_backward(N, means, scales, quats, skin_idx, skin_w, bones_gpu, v_mp, v_cp, g_means, g_scales, g_quats, nullptr);
+    if (on_bone_grad) {
+        if (v_bones.numel() == 0) v_bones = gpu_zeros({(int64_t)skel.J(), 12}, DType::Float32);
+        kgs_fill_zero(v_bones);
+    }
+    kgs_lbs_backward(N, means, scales, quats, skin_idx, skin_w, bones_gpu, v_mp, v_cp, g_means, g_scales, g_quats,
+                     on_bone_grad ? &v_bones : nullptr);
+    if (on_bone_grad) {
+        msplat_gpu_sync();
+        on_bone_grad(fid, v_bones.data<float>());
+    }
+
+    // ---- triangle-local regularisers (face path): hinge^2 on local position and local scale ----
+    lastReg = 0;
+    if ((cfg.w_pos > 0 || cfg.w_scale > 0) && !tri_k0.empty()) {
+        msplat_gpu_sync();
+        const float *mu = means.data<float>(), *ls = scales.data<float>();
+        const int32_t *si = skin_idx.data<int32_t>();
+        float *gm = g_means.data<float>(), *gs = g_scales.data<float>();
+        // Soft box per Gaussian, summed (not a mean): L = w_pos·Σ_i max(|u_i| − pos_thresh, 0)^2
+        //                                               + w_scale·Σ_i Σ_c max(s_ic/k0 − scale_thresh, 0)^2,
+        // u = (μ − c0)/k0 in rest space. lastReg is exactly the L whose gradient is added below.
+        double sum = 0;
+        if (cfg.reg_ga) {
+            const int32_t *rad = kgs_last_radii().data<int32_t>();
+            int nv = 0;
+            for (int i = 0; i < N; i++) nv += rad[i] > 0;
+            const double inv = 1.0 / std::max(nv, 1);
+            for (int i = 0; i < N; i++) {
+                if (rad[i] <= 0) continue;
+                const int b = si[4 * i];
+                const double ik = 1.0 / tri_k0[b];
+                if (cfg.w_pos > 0) {
+                    double d[3], len = 0;
+                    for (int c = 0; c < 3; c++) { d[c] = (mu[3 * i + c] - tri_c0[3 * b + c]) * ik; len += d[c] * d[c]; }
+                    len = std::sqrt(len);
+                    if (len > cfg.pos_thresh) {
+                        sum += cfg.w_pos * inv * (len - cfg.pos_thresh);
+                        for (int c = 0; c < 3; c++) gm[3 * i + c] += (float)(cfg.w_pos * inv * (d[c] / len) * ik);
+                    }
+                }
+                if (cfg.w_scale > 0) {
+                    double sc[3], r[3], n2 = 0;
+                    for (int c = 0; c < 3; c++) {
+                        sc[c] = std::exp((double)ls[3 * i + c]) * ik;
+                        r[c] = std::max(sc[c] - cfg.scale_thresh, 0.0);
+                        n2 += r[c] * r[c];
+                    }
+                    if (n2 > 0) {
+                        const double n = std::sqrt(n2);
+                        sum += cfg.w_scale * inv * n;
+                        for (int c = 0; c < 3; c++) gs[3 * i + c] += (float)(cfg.w_scale * inv * (r[c] / n) * sc[c]);
+                    }
+                }
+            }
+        } else
+        for (int i = 0; i < N; i++) {
+            const int b = si[4 * i];
+            const double ik = 1.0 / tri_k0[b];
+            if (cfg.w_pos > 0) {
+                double d[3], len = 0;
+                for (int c = 0; c < 3; c++) { d[c] = (mu[3 * i + c] - tri_c0[3 * b + c]) * ik; len += d[c] * d[c]; }
+                len = std::sqrt(len);
+                const double ex = len - cfg.pos_thresh;
+                if (ex > 0) {
+                    sum += cfg.w_pos * ex * ex;
+                    for (int c = 0; c < 3; c++) gm[3 * i + c] += (float)(cfg.w_pos * 2 * ex * (d[c] / len) * ik);
+                }
+            }
+            if (cfg.w_scale > 0)
+                for (int c = 0; c < 3; c++) {
+                    const double sc = std::exp((double)ls[3 * i + c]) * ik, ex = sc - cfg.scale_thresh;
+                    if (ex > 0) { sum += cfg.w_scale * ex * ex; gs[3 * i + c] += (float)(cfg.w_scale * 2 * ex * sc); }
+                }
+        }
+        lastReg = sum;
+    }
 
     // ---- Adam ----
     adam_t++;
@@ -163,8 +266,9 @@ void Trainer::step(int it) {
     for (int i = 0; i < 6; i++) kgs_adam(*P[i], *Gr[i], m_[i], v_[i], lr[i] / bc1, bc2s, b1, b2, eps, (uint32_t)i);
     msplat_gpu_sync();
     // the SSIM kernel adds ssim_weight for every masked-out pixel (its gradient is masked); remove that constant
-    lastLoss = (*kgs_loss_sum().data<float>() - cfg.ssim_weight * (double)((int64_t)H * W - F.mask_count)) /
-               (double)std::max<int64_t>(F.mask_count, 1);
+    lastLoss = full ? *kgs_loss_sum().data<float>() / ((double)H * W)
+                    : (*kgs_loss_sum().data<float>() - cfg.ssim_weight * (double)((int64_t)H * W - F.mask_count)) /
+                          (double)std::max<int64_t>(F.mask_count, 1);
 
     // ---- densification statistics (screen-space gradient in 3DGS NDC units) ----
     if (cfg.densify) {
@@ -173,8 +277,10 @@ void Trainer::step(int it) {
         for (int i = 0; i < N; i++) {
             if (rad[i] <= 0) continue;
             double gx = vxy[2 * i] * 0.5 * W, gy = vxy[2 * i + 1] * 0.5 * H;
+            if (cfg.densify_contrib && std::sqrt(gx * gx + gy * gy) <= cfg.densify_contrib_eps) continue;
             grad_accum[i] += std::sqrt(gx * gx + gy * gy);
             grad_count[i]++;
+            max_radii[i] = std::max(max_radii[i], rad[i]);
         }
     }
 }
@@ -187,8 +293,11 @@ void Trainer::train() {
         step(it);
         if (cfg.densify && it >= cfg.densify_from && it <= until && it % cfg.densify_every == 0)
             densifyAndPrune(it);
+        if (cfg.densify && it < until &&
+            ((cfg.opacity_reset_every > 0 && it % cfg.opacity_reset_every == 0) || (cfg.opacity_reset_first && it == cfg.densify_from)))
+            resetOpacity();
         if (cfg.log_every > 0 && (it % cfg.log_every == 0 || it == 1))
-            fprintf(stderr, "[kgs] it=%d N=%d rgb_loss=%.5f aux_loss=%.5f\n", it, N, lastLoss, lastAux);
+            fprintf(stderr, "[kgs] it=%d N=%d rgb_loss=%.5f aux_loss=%.5f reg=%.5f\n", it, N, lastLoss, lastAux, lastReg);
     }
     msplat_gpu_sync();
     const KgsIsectStats st = kgs_isect_stats();
@@ -196,6 +305,17 @@ void Trainer::train() {
         fprintf(stderr, "[kgs] WARNING: intersection capacity exceeded: %u tiles (%u intersections) were dropped "
                         "(rendered transparent) during training\n", st.dropped_tiles - st0.dropped_tiles,
                 st.dropped_isect - st0.dropped_isect);
+}
+
+// 3DGS reset_opacity: opacity = min(opacity, 0.01); its Adam moments restart.
+void Trainer::resetOpacity() {
+    msplat_gpu_sync();
+    const float cap = std::log(0.01f / 0.99f);
+    float *o = opac.data<float>();
+    for (int i = 0; i < N; i++) o[i] = std::min(o[i], cap);
+    memset(m_[5].data<float>(), 0, m_[5].numel() * sizeof(float));
+    memset(v_[5].data<float>(), 0, v_[5].numel() * sizeof(float));
+    fprintf(stderr, "[kgs] opacity reset (N=%d)\n", N);
 }
 
 Gaussians Trainer::download() const {
@@ -245,11 +365,42 @@ void Trainer::densifyAndPrune(int it) {
     };
     int nclone = 0, nsplit = 0, nprune = 0;
     int survivors = 0;
-    for (int i = 0; i < N; i++) survivors += (1.f / (1.f + std::exp(-g.opacities[i]))) >= cfg.min_opacity;
-    int budget = std::max(0, cfg.max_gaussians - survivors);  // extra rows allowed this round
+    // size pruning starts after the first opacity reset interval, as in the reference (train.py size_threshold)
+    const bool sizeOn = cfg.opacity_reset_every > 0 && it > cfg.opacity_reset_every;
+    int why[3] = {0, 0, 0};  // candidates by cause: opacity, screen, world (may overlap)
+    std::vector<uint8_t> cand(N, 0);
     for (int i = 0; i < N; i++) {
-        const float op = 1.f / (1.f + std::exp(-g.opacities[i]));
-        if (op < cfg.min_opacity) { nprune++; continue; }
+        const bool lowOp = (1.f / (1.f + std::exp(-g.opacities[i]))) < cfg.min_opacity;
+        const bool bigS = sizeOn && cfg.prune_screen > 0 && max_radii[i] > cfg.prune_screen;
+        const bool bigW = sizeOn && cfg.prune_world > 0 &&
+                          std::exp(std::max({g.scales[i * 3], g.scales[i * 3 + 1], g.scales[i * 3 + 2]})) > cfg.prune_world;
+        why[0] += lowOp; why[1] += bigS; why[2] += bigW;
+        cand[i] = lowOp || bigS || bigW;
+    }
+    // face path: a triangle that loses all its Gaussians could never get one again (children come from parents),
+    // so such a triangle keeps all its candidates (GaussianAvatars prune_points; Codex yuz-e2-tasarim #9)
+    std::vector<int> alive;
+    if (cfg.keep_one_per_bone) {
+        alive.assign(skel.J(), 0);
+        for (int i = 0; i < N; i++) alive[g.skin_idx[4 * i]] += !cand[i];
+    }
+    auto pruned = [&](int i) { return cand[i] && !(cfg.keep_one_per_bone && alive[g.skin_idx[4 * i]] == 0); };
+    for (int i = 0; i < N; i++) survivors += pruned(i) ? 0 : 1;
+    int budget = std::max(0, cfg.max_gaussians - survivors);  // extra rows allowed this round
+    if (const char *dbg = std::getenv("KGS_DBG_BONES")) {   // tani: verilen kemik araligindaki Gaussian'larin cogalma sinyali
+        int b0 = 0, b1 = 0; sscanf(dbg, "%d:%d", &b0, &b1);
+        int n = 0, hot = 0, seen = 0; double sum = 0, cnt = 0; std::vector<double> av;
+        for (int i = 0; i < N; i++) {
+            const int b = g.skin_idx[4 * i]; if (b < b0 || b > b1) continue;
+            n++; const double a = grad_count[i] > 0 ? grad_accum[i] / grad_count[i] : 0.0; av.push_back(a);
+            hot += a >= cfg.grad_thresh; seen += grad_count[i] > 0; cnt += grad_count[i];
+        }
+        std::sort(av.begin(), av.end());
+        if (n) fprintf(stderr, "[kgs-dbg] it=%d bones %d-%d: n=%d counted=%d mean_count=%.1f avg_grad med %.2e p90 %.2e max %.2e hot=%d (thresh %.1e)\n", it, b0, b1, n, seen,
+                       cnt / n, av[n / 2], av[(n * 9) / 10], av.back(), hot, cfg.grad_thresh);
+    }
+    for (int i = 0; i < N; i++) {
+        if (pruned(i)) { nprune++; continue; }
         const double avg = grad_count[i] > 0 ? grad_accum[i] / grad_count[i] : 0.0;
         const float smax = std::exp(std::max({g.scales[i * 3], g.scales[i * 3 + 1], g.scales[i * 3 + 2]}));
         const bool hot = avg >= cfg.grad_thresh && budget >= 1;
@@ -280,7 +431,18 @@ void Trainer::densifyAndPrune(int it) {
     }
     upload(o);
     for (int k = 0; k < 12; k++) memcpy(ms[k]->data<float>(), om[k].data(), om[k].size() * 4);
-    fprintf(stderr, "[kgs] densify it=%d clone=%d split=%d prune=%d -> N=%d\n", it, nclone, nsplit, nprune, N);
+    {   // health monitor: largest share of Gaussians on one bone, and Gaussians with all three axes under the rasteriser's floor
+        std::vector<int> per(std::max(skel.J(), 1), 0);
+        int64_t tiny = 0;
+        int top = 0;
+        for (int64_t i = 0; i < o.N; i++) {
+            const int b = o.skin_idx[i * 4];
+            if (b >= 0 && b < (int)per.size()) top = std::max(top, ++per[b]);
+            tiny += std::max({o.scales[i * 3], o.scales[i * 3 + 1], o.scales[i * 3 + 2]}) < -15.f;
+        }
+        fprintf(stderr, "[kgs] densify it=%d clone=%d split=%d prune=%d (opacity %d, screen %d, world %d) -> N=%d, top bone %.1f%%, tiny %lld\n", it, nclone, nsplit,
+                nprune, why[0], why[1], why[2], N, 100.0 * top / std::max<int64_t>(o.N, 1), (long long)tiny);
+    }
 }
 
 void Trainer::render(const std::vector<float> &bones, std::vector<float> &rgb, std::vector<float> *alpha,

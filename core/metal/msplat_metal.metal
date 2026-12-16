@@ -4235,10 +4235,13 @@ kernel void kgs_lbs_backward_kernel(
     float3x3 Gc = transpose(A) * G * A;   // dL/dS (canonical), symmetric
     float vc[6] = {Gc[0][0], 2.f * Gc[1][0], 2.f * Gc[2][0], Gc[1][1], 2.f * Gc[2][1], Gc[2][2]};
     scale_rot_to_cov3d_vjp(s, 1.f, q, vc, &(v_scales[3 * idx]), &(v_quats[4 * idx]));
-    // d/d(log s) = d/ds * s  (the clamp in exp_scale_clamped is treated as identity)
-    v_scales[3 * idx + 0] *= s.x;
-    v_scales[3 * idx + 1] *= s.y;
-    v_scales[3 * idx + 2] *= s.z;
+    // d/d(log s) = d/ds * s. At the clamp of exp_scale_clamped the gradient that pushes further out is dropped
+    // (projected gradient): treating the clamp as identity let Adam drive log-scales to -350 with no way back.
+    for (int k = 0; k < 3; ++k) {
+        float gk = v_scales[3 * idx + k] * s[k];
+        if ((log_s[k] <= -15.f && gk > 0.f) || (log_s[k] >= 15.f && gk < 0.f)) gk = 0.f;
+        v_scales[3 * idx + k] = gk;
+    }
     // scale_rot_to_cov3d_vjp differentiates w.r.t. the normalized quaternion q̂;
     // chain through q̂ = q/|q|: dL/dq = (I − q̂ q̂ᵀ) dL/dq̂ / |q|
     float qn2 = max(dot(q, q), 1e-8f);

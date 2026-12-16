@@ -8,7 +8,10 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 
+#include <atomic>
 #include <cmath>
+#include <dispatch/dispatch.h>
+#include <map>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -739,12 +742,10 @@ void lbsReference(const Gaussians &g, const std::vector<float> &bones, std::vect
 
 // ============================== camera ========================================
 
-KgsView makeView(const Views &v) {
-    KgsView kv;
-    kv.width = v.width; kv.height = v.height;
-    kv.fx = (float)v.fx; kv.fy = (float)v.fy; kv.cx = (float)v.cx; kv.cy = (float)v.cy;
+CamCPU makeCam(int width, int height, double fx, double fy, double cx, double cy, const double d[16]) {
+    CamCPU c;
+    c.fx = (float)fx; c.fy = (float)fy; c.cx = (float)cx; c.cy = (float)cy;
     // Same math as Model::prepareCam: camToWorld is OpenGL (y up, z back); flip y,z to OpenCV.
-    const double *d = v.world_from_camera;
     double R[3][3], Rinv[3][3], T[3], Tinv[3];
     for (int i = 0; i < 3; i++) { R[i][0] = d[i * 4]; R[i][1] = -d[i * 4 + 1]; R[i][2] = -d[i * 4 + 2]; T[i] = d[i * 4 + 3]; }
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rinv[i][j] = R[j][i];
@@ -752,19 +753,290 @@ KgsView makeView(const Views &v) {
     float vm[16] = {(float)Rinv[0][0], (float)Rinv[0][1], (float)Rinv[0][2], (float)Tinv[0],
                     (float)Rinv[1][0], (float)Rinv[1][1], (float)Rinv[1][2], (float)Tinv[1],
                     (float)Rinv[2][0], (float)Rinv[2][1], (float)Rinv[2][2], (float)Tinv[2], 0, 0, 0, 1};
-    float fovX = 2.0f * std::atan(v.width / (2.0f * (float)v.fx));
-    float fovY = 2.0f * std::atan(v.height / (2.0f * (float)v.fy));
+    float fovX = 2.0f * std::atan(width / (2.0f * (float)fx));
+    float fovY = 2.0f * std::atan(height / (2.0f * (float)fy));
     float t_p = 0.001f * std::tan(0.5f * fovY), r_p = 0.001f * std::tan(0.5f * fovX);
     float pm[16] = {0.001f / r_p, 0, 0, 0, 0, 0.001f / t_p, 0, 0,
                     0, 0, (1000.0f + 0.001f) / (1000.0f - 0.001f), -1000.0f * 0.001f / (1000.0f - 0.001f), 0, 0, 1, 0};
-    float pvm[16] = {};
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) pvm[i * 4 + j] += pm[i * 4 + k] * vm[k * 4 + j];
+    memcpy(c.viewmat, vm, sizeof(vm));
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) c.projmat[i * 4 + j] += pm[i * 4 + k] * vm[k * 4 + j];
+    for (int i = 0; i < 3; i++) c.cam_pos[i] = (float)T[i];
+    return c;
+}
+
+KgsView makeView(const Views &v) {
+    KgsView kv;
+    kv.width = v.width; kv.height = v.height;
+    const CamCPU c = makeCam(v.width, v.height, v.fx, v.fy, v.cx, v.cy, v.world_from_camera);
+    kv.fx = c.fx; kv.fy = c.fy; kv.cx = c.cx; kv.cy = c.cy;
     kv.viewmat = gpu_empty({4, 4}, DType::Float32);
-    memcpy(kv.viewmat.data_ptr(), vm, sizeof(vm));
+    memcpy(kv.viewmat.data_ptr(), c.viewmat, sizeof(c.viewmat));
     kv.projmat = gpu_empty({4, 4}, DType::Float32);
-    memcpy(kv.projmat.data_ptr(), pvm, sizeof(pvm));
-    for (int i = 0; i < 3; i++) kv.cam_pos[i] = (float)T[i];
+    memcpy(kv.projmat.data_ptr(), c.projmat, sizeof(c.projmat));
+    for (int i = 0; i < 3; i++) kv.cam_pos[i] = c.cam_pos[i];
     return kv;
+}
+
+std::vector<uint8_t> readImage8(const std::string &path, int channels, int &w, int &h) { return readPng8(path, channels, w, h); }
+
+std::vector<uint8_t> restEdges(const float *V, const int32_t *tri, int F) {
+    std::vector<uint8_t> e(F, 0);
+    for (int f = 0; f < F; f++) {
+        double best = -1;
+        for (int k = 0; k < 3; k++) {
+            const float *a = V + 3 * tri[3 * f + k], *b = V + 3 * tri[3 * f + (k + 1) % 3];
+            const double l = std::pow((double)b[0] - a[0], 2) + std::pow((double)b[1] - a[1], 2) + std::pow((double)b[2] - a[2], 2);
+            if (l > best) { best = l; e[f] = (uint8_t)k; }
+        }
+    }
+    return e;
+}
+
+std::vector<double> triangleFrames(const float *V, int nV, const int32_t *tri, int F, const uint8_t *edge, int *degenerate) {
+    std::vector<double> out((size_t)F * 12, 0.0);
+    std::vector<double> vn((size_t)nV * 3, 0.0), fn((size_t)F * 3);
+    for (int f = 0; f < F; f++) {  // un-normalised face normal = 2·area·n: area-weighted vertex normals
+        const float *a = V + 3 * tri[3 * f], *b = V + 3 * tri[3 * f + 1], *c = V + 3 * tri[3 * f + 2];
+        const double u[3] = {(double)b[0] - a[0], (double)b[1] - a[1], (double)b[2] - a[2]};
+        const double w[3] = {(double)c[0] - a[0], (double)c[1] - a[1], (double)c[2] - a[2]};
+        double *n = &fn[(size_t)f * 3];
+        n[0] = u[1] * w[2] - u[2] * w[1]; n[1] = u[2] * w[0] - u[0] * w[2]; n[2] = u[0] * w[1] - u[1] * w[0];
+        for (int k = 0; k < 3; k++) for (int i = 0; i < 3; i++) vn[(size_t)tri[3 * f + k] * 3 + i] += n[i];
+    }
+    int bad = 0;
+    for (int f = 0; f < F; f++) {
+        const int e0 = edge ? edge[f] : 0;
+        const float *a = V + 3 * tri[3 * f + e0], *b = V + 3 * tri[3 * f + (e0 + 1) % 3];
+        double *o = &out[(size_t)f * 12];
+        double e[3], n[3] = {0, 0, 0};
+        for (int i = 0; i < 3; i++) {
+            o[i * 4 + 3] = ((double)V[3 * tri[3 * f] + i] + V[3 * tri[3 * f + 1] + i] + V[3 * tri[3 * f + 2] + i]) / 3.0;
+            e[i] = (double)b[i] - a[i];
+            for (int k = 0; k < 3; k++) n[i] += vn[(size_t)tri[3 * f + k] * 3 + i];
+        }
+        const double le = std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+        const double *g = &fn[(size_t)f * 3];
+        const double area2 = std::sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        if (!(le > 1e-9) || !std::isfinite(le + area2)) { bad++; continue; }
+        for (double &x : e) x /= le;
+        const double d = n[0] * e[0] + n[1] * e[1] + n[2] * e[2];
+        for (int i = 0; i < 3; i++) n[i] -= d * e[i];
+        const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(ln > 1e-12) || !std::isfinite(ln)) { bad++; continue; }
+        for (double &x : n) x /= ln;
+        const double e2[3] = {n[1] * e[2] - n[2] * e[1], n[2] * e[0] - n[0] * e[2], n[0] * e[1] - n[1] * e[0]};
+        const double k = 0.5 * (le + area2 / le);   // height over the chosen edge = 2·area / |e|
+        for (int i = 0; i < 3; i++) { o[i * 4] = k * e[i]; o[i * 4 + 1] = k * e2[i]; o[i * 4 + 2] = k * n[i]; }
+    }
+    if (degenerate) *degenerate = bad;
+    return out;
+}
+
+std::vector<float> triangleBones(const std::vector<double> &cur, const std::vector<double> &rest, const std::vector<float> *prev) {
+    const size_t F = cur.size() / 12;
+    std::vector<float> M(F * 12, 0.f);
+    for (size_t f = 0; f < F; f++) {
+        const double *A = &cur[f * 12], *B = &rest[f * 12];
+        float *m = &M[f * 12];
+        const double k2 = B[0] * B[0] + B[4] * B[4] + B[8] * B[8];        // k0^2 (columns of B are k0·orthonormal)
+        const double a2 = A[0] * A[0] + A[4] * A[4] + A[8] * A[8];
+        if (k2 <= 0 || a2 <= 0) {
+            (void)prev;
+            m[0] = m[5] = m[10] = 1.f;                                    // rest orientation and size, current centroid
+            m[3] = (float)(A[3] - B[3]); m[7] = (float)(A[7] - B[7]); m[11] = (float)(A[11] - B[11]);
+            continue;
+        }
+        double L[9];  // A_cur · B^-1, B^-1 = B^T / k0^2
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++)
+            L[i * 3 + j] = (A[i * 4] * B[j * 4] + A[i * 4 + 1] * B[j * 4 + 1] + A[i * 4 + 2] * B[j * 4 + 2]) / k2;
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) m[i * 4 + j] = (float)L[i * 3 + j];
+            m[i * 4 + 3] = (float)(A[i * 4 + 3] - (L[i * 3] * B[3] + L[i * 3 + 1] * B[7] + L[i * 3 + 2] * B[11]));
+        }
+    }
+    return M;
+}
+
+TriRings triangleRings(const int32_t *tri, int F) {
+    std::map<std::pair<int32_t, int32_t>, std::vector<int>> edges;  // undirected edge -> triangles
+    for (int f = 0; f < F; f++)
+        for (int k = 0; k < 3; k++) {
+            int32_t a = tri[3 * f + k], b = tri[3 * f + (k + 1) % 3];
+            edges[std::minmax(a, b)].push_back(f);
+        }
+    TriRings r;
+    r.off.push_back(0);
+    for (int f = 0; f < F; f++) {
+        int32_t v[6];
+        int n = 0;
+        for (int k = 0; k < 3; k++) v[n++] = tri[3 * f + k];
+        for (int k = 0; k < 3; k++) {
+            int32_t a = tri[3 * f + k], b = tri[3 * f + (k + 1) % 3];
+            for (int g : edges[std::minmax(a, b)]) {
+                if (g == f) continue;
+                for (int j = 0; j < 3; j++) {
+                    const int32_t w = tri[3 * g + j];
+                    bool seen = false;
+                    for (int i = 0; i < n; i++) seen = seen || v[i] == w;
+                    if (!seen && n < 6) v[n++] = w;
+                }
+                break;  // one neighbour per edge
+            }
+        }
+        for (int i = 0; i < n; i++) r.idx.push_back(v[i]);
+        r.off.push_back((int32_t)r.idx.size());
+    }
+    return r;
+}
+
+// Eigen-decomposition of a symmetric 3x3 (cyclic Jacobi); columns of V are eigenvectors, descending eigenvalues.
+static void jacobi3(double A[3][3], double V[3][3], double ev[3]) {
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) V[i][j] = i == j;
+    for (int sweep = 0; sweep < 12; sweep++) {
+        const double off = std::fabs(A[0][1]) + std::fabs(A[0][2]) + std::fabs(A[1][2]);
+        if (off <= 1e-15 * (std::fabs(A[0][0]) + std::fabs(A[1][1]) + std::fabs(A[2][2]))) break;
+        for (int p = 0; p < 2; p++) for (int q = p + 1; q < 3; q++) {
+            if (std::fabs(A[p][q]) < 1e-300) continue;
+            const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+            const double t = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(t * t + 1), s2 = t * c;
+            for (int k = 0; k < 3; k++) { const double a = A[k][p], b = A[k][q]; A[k][p] = c * a - s2 * b; A[k][q] = s2 * a + c * b; }
+            for (int k = 0; k < 3; k++) { const double a = A[p][k], b = A[q][k]; A[p][k] = c * a - s2 * b; A[q][k] = s2 * a + c * b; }
+            for (int k = 0; k < 3; k++) { const double a = V[k][p], b = V[k][q]; V[k][p] = c * a - s2 * b; V[k][q] = s2 * a + c * b; }
+        }
+    }
+    int o[3] = {0, 1, 2};
+    std::sort(o, o + 3, [&](int a, int b) { return A[a][a] > A[b][b]; });
+    double Vs[3][3];
+    for (int k = 0; k < 3; k++) { ev[k] = A[o[k]][o[k]]; for (int i = 0; i < 3; i++) Vs[i][k] = V[i][o[k]]; }
+    memcpy(V, Vs, sizeof(Vs));
+}
+
+std::vector<float> ringBones(const float *rest, const float *cur, const int32_t *tri, int F, const TriRings &rings, int *degenerate) {
+    std::vector<float> M((size_t)F * 12, 0.f);
+    std::atomic<int> badCount{0};
+    std::atomic<int> *bc = &badCount;   // blocks capture by const copy: go through a pointer
+    float *Mp = M.data();
+    const int CH = 256;  // triangles per block; blocks run on all cores
+    dispatch_apply((size_t)((F + CH - 1) / CH), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t blk) {
+    int bad = 0;
+    for (int f = (int)blk * CH; f < std::min(F, ((int)blk + 1) * CH); f++) {
+        const int32_t *ix = &rings.idx[rings.off[f]];
+        const int n = rings.off[f + 1] - rings.off[f];
+        double Xm[3] = {0, 0, 0}, xm[3] = {0, 0, 0}, c0[3], c[3];
+        for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) { Xm[k] += rest[3 * ix[i] + k]; xm[k] += cur[3 * ix[i] + k]; }
+        for (int k = 0; k < 3; k++) {
+            Xm[k] /= n; xm[k] /= n;
+            c0[k] = ((double)rest[3 * tri[3 * f] + k] + rest[3 * tri[3 * f + 1] + k] + rest[3 * tri[3 * f + 2] + k]) / 3.0;
+            c[k] = ((double)cur[3 * tri[3 * f] + k] + cur[3 * tri[3 * f + 1] + k] + cur[3 * tri[3 * f + 2] + k]) / 3.0;
+        }
+        double H[3][3] = {}, XX = 0;  // H = Σ x Xᵀ (rest → current)
+        for (int i = 0; i < n; i++) {
+            double X[3], x[3];
+            for (int k = 0; k < 3; k++) { X[k] = rest[3 * ix[i] + k] - Xm[k]; x[k] = cur[3 * ix[i] + k] - xm[k]; XX += X[k] * X[k]; }
+            for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) H[a][b] += x[a] * X[b];
+        }
+        float *m = Mp + (size_t)f * 12;
+        double K[3][3], V[3][3], ev[3];
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) { K[a][b] = 0; for (int k = 0; k < 3; k++) K[a][b] += H[k][a] * H[k][b]; }
+        jacobi3(K, V, ev);
+        const double s1 = std::sqrt(std::max(ev[0], 0.0)), s2 = std::sqrt(std::max(ev[1], 0.0));
+        bool ok = std::isfinite(s1 + s2 + XX) && XX > 1e-18 && s2 > 1e-6 * s1 && s1 > 0;
+        double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, sc = 1;
+        if (ok) {
+            double u1[3], u2[3], u3[3], v1[3], v2[3], v3[3];
+            for (int k = 0; k < 3; k++) { v1[k] = V[k][0]; v2[k] = V[k][1]; }
+            v3[0] = v1[1] * v2[2] - v1[2] * v2[1]; v3[1] = v1[2] * v2[0] - v1[0] * v2[2]; v3[2] = v1[0] * v2[1] - v1[1] * v2[0];
+            for (int a = 0; a < 3; a++) { u1[a] = 0; u2[a] = 0; for (int k = 0; k < 3; k++) { u1[a] += H[a][k] * v1[k]; u2[a] += H[a][k] * v2[k]; } u1[a] /= s1; u2[a] /= s2; }
+            // re-orthonormalise u2 against u1 (numerical), u3 = u1 × u2 keeps det(R) = +1
+            double d = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2], l = 0;
+            for (int a = 0; a < 3; a++) { u2[a] -= d * u1[a]; l += u2[a] * u2[a]; }
+            l = std::sqrt(l);
+            ok = l > 1e-9;
+            if (ok) {
+                for (double &x : u2) x /= l;
+                u3[0] = u1[1] * u2[2] - u1[2] * u2[1]; u3[1] = u1[2] * u2[0] - u1[0] * u2[2]; u3[2] = u1[0] * u2[1] - u1[1] * u2[0];
+                double s3 = 0;  // signed third singular value along (u3, v3)
+                for (int a = 0; a < 3; a++) for (int k = 0; k < 3; k++) s3 += u3[a] * H[a][k] * v3[k];
+                for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) R[a][b] = u1[a] * v1[b] + u2[a] * v2[b] + u3[a] * v3[b];
+                sc = (s1 + s2 + s3) / XX;
+                ok = std::isfinite(sc) && sc > 1e-3 && sc < 1e3;
+            }
+        }
+        if (!ok) { bad++; sc = 1; for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) R[a][b] = a == b; }
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++) m[a * 4 + b] = (float)(sc * R[a][b]);
+            m[a * 4 + 3] = (float)(c[a] - sc * (R[a][0] * c0[0] + R[a][1] * c0[1] + R[a][2] * c0[2]));
+        }
+    }
+    *bc += bad;
+    });
+    const int bad = badCount.load();
+    if (degenerate) *degenerate = bad;
+    return M;
+}
+
+// Adjoint of ringBones: gM [F,12] (dL/dM, same layout) → gV [V,3] += dL/d(cur).
+// With H = Σ x Xᵀ, S = RᵀH (symmetric), s = tr(S)/ΣX², A = sR, b = c − A c0:
+//   dR = R[ω]×, (tr(S)I − S) ω = axial(RᵀdH − dHᵀR), ds = tr(RᵀdH)/ΣX²
+//   ⇒ dL/dH = (⟨G,R⟩/ΣX²) R + R[p]×,  G = g_A − g_b c0ᵀ,  p = s (tr(S)I − S)⁻¹ axial(RᵀG − GᵀR)
+// A ring whose fit is not differentiable (degenerate fallback) passes only the centroid term.
+void ringBonesBackward(const float *rest, const float *cur, const int32_t *tri, int F, const TriRings &rings, const float *M,
+                       const float *gM, double *gV) {
+    for (int f = 0; f < F; f++) {
+        const float *m = M + (size_t)f * 12, *g = gM + (size_t)f * 12;
+        for (int k = 0; k < 3; k++) for (int a = 0; a < 3; a++) gV[3 * tri[3 * f + k] + a] += g[a * 4 + 3] / 3.0;
+        const int32_t *ix = &rings.idx[rings.off[f]];
+        const int n = rings.off[f + 1] - rings.off[f];
+        double Xm[3] = {0, 0, 0}, xm[3] = {0, 0, 0}, c0[3];
+        for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) { Xm[k] += rest[3 * ix[i] + k]; xm[k] += cur[3 * ix[i] + k]; }
+        for (int k = 0; k < 3; k++) {
+            Xm[k] /= n; xm[k] /= n;
+            c0[k] = ((double)rest[3 * tri[3 * f] + k] + rest[3 * tri[3 * f + 1] + k] + rest[3 * tri[3 * f + 2] + k]) / 3.0;
+        }
+        double H[3][3] = {}, XX = 0;
+        for (int i = 0; i < n; i++) {
+            double X[3], x[3];
+            for (int k = 0; k < 3; k++) { X[k] = rest[3 * ix[i] + k] - Xm[k]; x[k] = cur[3 * ix[i] + k] - xm[k]; XX += X[k] * X[k]; }
+            for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) H[a][b] += x[a] * X[b];
+        }
+        const double det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+        if (!(det > 0) || !(XX > 1e-18)) continue;
+        const double sc = std::cbrt(det);
+        double R[3][3], G[3][3], S[3][3], Q[3][3], GR = 0, trS = 0;
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) { R[a][b] = m[a * 4 + b] / sc; G[a][b] = g[a * 4 + b] - g[a * 4 + 3] * c0[b]; GR += G[a][b] * R[a][b]; }
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+            S[a][b] = 0; Q[a][b] = 0;
+            for (int k = 0; k < 3; k++) { S[a][b] += R[k][a] * H[k][b]; Q[a][b] += R[k][a] * G[k][b]; }
+        }
+        for (int a = 0; a < 3; a++) trS += S[a][a];
+        // the forward pass fell back to A = I (no usable fit, or scale outside its accepted range): then A is not
+        // tr(S)/ΣX² · R and does not depend on the ring; only the centroid term above applies
+        if (!(std::fabs(trS / XX - sc) <= 1e-3 * sc)) continue;
+        double B[3][3];
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) B[a][b] = (a == b ? trS : 0) - 0.5 * (S[a][b] + S[b][a]);
+        const double q[3] = {Q[2][1] - Q[1][2], Q[0][2] - Q[2][0], Q[1][0] - Q[0][1]};
+        double C[3][3];  // cofactors of B
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+            const int a1 = (a + 1) % 3, a2 = (a + 2) % 3, b1 = (b + 1) % 3, b2 = (b + 2) % 3;
+            C[a][b] = B[a1][b1] * B[a2][b2] - B[a1][b2] * B[a2][b1];
+        }
+        const double dB = B[0][0] * C[0][0] + B[0][1] * C[0][1] + B[0][2] * C[0][2];
+        if (!(std::fabs(dB) > 1e-9 * std::fabs(trS * trS * trS)) || !(trS > 0)) continue;   // no unique rotation: skip
+        double pv[3];
+        for (int a = 0; a < 3; a++) pv[a] = sc * (C[0][a] * q[0] + C[1][a] * q[1] + C[2][a] * q[2]) / dB;   // B⁻¹ = Cᵀ/det
+        const double Px[3][3] = {{0, -pv[2], pv[1]}, {pv[2], 0, -pv[0]}, {-pv[1], pv[0], 0}};
+        double GH[3][3];
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+            GH[a][b] = GR / XX * R[a][b];
+            for (int k = 0; k < 3; k++) GH[a][b] += R[a][k] * Px[k][b];
+        }
+        for (int i = 0; i < n; i++)
+            for (int a = 0; a < 3; a++) {
+                double v = 0;
+                for (int b = 0; b < 3; b++) v += GH[a][b] * (rest[3 * ix[i] + b] - Xm[b]);
+                gV[3 * ix[i] + a] += v;
+            }
+    }
 }
 
 }  // namespace kgs

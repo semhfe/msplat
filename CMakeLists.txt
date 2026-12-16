@@ -131,6 +131,9 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     # KineticGS avatar tool (canonical Gaussians + LBS); separate from the 3DGS CLI
     add_executable(kgs-avatar cli/kgs_avatar.mm)
     target_link_libraries(kgs-avatar PRIVATE msplat_core CLI11::CLI11 pthread)
+    # KineticGS face path: mesh-bound Gaussians from an ftake
+    add_executable(kgs-face cli/kgs_face.mm)
+    target_link_libraries(kgs-face PRIVATE msplat_core CLI11::CLI11 pthread)
 endif()
 
 # --- Python bindings (optional, enabled when building via scikit-build-core) ---

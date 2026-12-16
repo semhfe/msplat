@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -138,6 +139,45 @@ void lbsReference(const Gaussians &g, const std::vector<float> &bones, std::vect
 // msplat view for the contract camera (§9): OpenGL camera frame, u = fx·x/(−z)+cx.
 KgsView makeView(const Views &v);
 
+// Face path (ftake): one camera per frame, kept on the CPU and copied into the trainer's view per step.
+struct CamCPU {
+    float fx = 0, fy = 0, cx = 0, cy = 0;
+    float viewmat[16] = {}, projmat[16] = {}, cam_pos[3] = {};
+};
+// Same math as makeView. world_from_camera: row-major 4x4, OpenGL camera frame (contract §9).
+CamCPU makeCam(int width, int height, double fx, double fy, double cx, double cy, const double world_from_camera[16]);
+// PNG or JPEG → interleaved uint8 (channels 1 or 3), no colour conversion.
+std::vector<uint8_t> readImage8(const std::string &path, int channels, int &w, int &h);
+
+// Mesh-bound Gaussians: per-triangle frame [A | c] (row-major 3x4), c = centroid, A = k·[e, n×e, n]:
+//   e = direction of the edge chosen per triangle by `edge` (0: v0→v1, 1: v1→v2, 2: v2→v0; use restEdges() so that
+//       the same, longest-at-rest edge is used in every frame; nullptr = edge 0),
+//   n = smoothed normal: sum of the three vertex normals (area-weighted over incident triangles), made orthogonal
+//       to e. A sliver that folds keeps the orientation of its neighbourhood instead of flipping (Codex #3),
+//   k = (|e| + height over e)/2, the GaussianAvatars scale.
+// Triangles with no usable edge/normal get A = 0 and are counted in *degenerate.
+std::vector<double> triangleFrames(const float *verts, int V, const int32_t *tris, int F, const uint8_t *edge = nullptr,
+                                   int *degenerate = nullptr);
+std::vector<uint8_t> restEdges(const float *restVerts, const int32_t *tris, int F);  // index of the longest edge
+// Bones M_f = [A | c]·[A0 | c0]^-1, packed [F,12] float. A degenerate current or rest triangle keeps the rest
+// orientation and size and follows the current centroid (`prev` is unused).
+std::vector<float> triangleBones(const std::vector<double> &cur, const std::vector<double> &rest,
+                                 const std::vector<float> *prev = nullptr);
+
+// Per-triangle neighbourhood (CSR): the triangle's three vertices plus the opposite vertex of each edge-adjacent
+// triangle (3 to 6 vertices).
+struct TriRings { std::vector<int32_t> off, idx; };
+TriRings triangleRings(const int32_t *tris, int F);
+// Bones by a local similarity fit (Kabsch with scale) of the rest ring onto the current ring:
+// M_f = [s·R | c − s·R·c0], c/c0 = current/rest centroid of the triangle itself. Unlike a single-triangle frame, a
+// triangle that collapses or folds (eyelids on a blink) keeps the rotation of its neighbourhood (Codex #3).
+// A ring with no usable fit gets the rest orientation and size at the current centroid, counted in *degenerate.
+std::vector<float> ringBones(const float *rest, const float *cur, const int32_t *tris, int F, const TriRings &rings,
+                             int *degenerate = nullptr);
+// Adjoint of ringBones: accumulates dL/d(cur) [V,3] into gV from dL/dM [F,12]; M = ringBones(...) of the same inputs.
+void ringBonesBackward(const float *rest, const float *cur, const int32_t *tris, int F, const TriRings &rings, const float *M,
+                       const float *gM, double *gV);
+
 }  // namespace kgs
 
 #endif
@@ -161,11 +201,34 @@ struct TrainConfig {
     // mean |dL/d ndc|. 3DGS uses 2e-4 with a full-image mean loss; our RGB loss is a mask mean, so
     // gradients are larger. 1e-3: one exploratory toy run (2026-11-09): N 34k vs 110k, same test PSNR.
     float grad_thresh = 1e-3f;
+    // densification statistics count only views where the Gaussian's screen gradient exceeds densify_contrib_eps (0: it
+    // reached a pixel before the transmittance cut-off), not every view where it projects on screen: a mouth interior hidden behind
+    // closed lips in most frames otherwise has its gradient averaged down below grad_thresh and never densifies.
+    bool densify_contrib = false;
+    float densify_contrib_eps = 0.f;   // with densify_contrib: a view counts only if its screen gradient exceeds this (0 = any non-zero)
     float percent_dense = 0.01f;   // clone below / split above this scale (m)
     float min_opacity = 0.005f;
     int max_gaussians = 300000;
     uint32_t seed = 1;
     int log_every = 100;
+    // face path
+    bool rgb_full = false;        // RGB loss over the whole image (GT has cfg.bg baked in) instead of mask-normalised
+    // triangle-local regularisers (GaussianAvatars-style hinges; 0 = off). Local = (x − c0) / k0 of the bound triangle.
+    float w_pos = 0, pos_thresh = 1.0f, w_scale = 0, scale_thresh = 0.6f;
+    bool keep_one_per_bone = false;   // a bone whose Gaussians would all be pruned keeps all of them (GaussianAvatars prune_points)
+    bool epoch_sampling = false;      // training frames in shuffled epochs (each once per epoch) instead of with replacement
+    // GaussianAvatars (train.py) form of the two hinges: mean over the Gaussians visible in the sampled view of
+    // relu(|u| − pos_thresh) and of |relu(s/k0 − scale_thresh)|₂ (linear, not squared; their weights: 0.01 and 1).
+    bool reg_ga = false;
+    // GaussianAvatars schedule pieces (0 = off): opacity clamp to 0.01 every N iterations while densifying (and once
+    // at densify_from when opacity_reset_first); after the first opacity_reset_every iterations, pruning of Gaussians
+    // whose largest world scale exceeds prune_world metres (theirs: 0.1 × scene extent). prune_screen (largest screen
+    // radius since the last densification, px) is NOT what the reference does: its screen test reads a counter that
+    // was just zeroed (gaussian_model.py densification_postfix), so it never prunes. Kept as a KGS-only experiment.
+    // Their window is strict (it > from, it < until); ours is inclusive: pass from+1 / until−1 to match.
+    int opacity_reset_every = 0;
+    bool opacity_reset_first = false;
+    float prune_screen = 0, prune_world = 0;
 };
 
 // Training frame: view + pose; GPU copies of targets.
@@ -176,6 +239,8 @@ struct Frame {
     std::vector<float> depth;     // [H*W] metres, 0 = invalid
     std::vector<uint8_t> mask_cpu;
     int64_t mask_count = 0;
+    bool has_cam = false;         // face path: per-frame camera (else the trainer's fixed view)
+    CamCPU cam;
 };
 
 class Trainer {
@@ -184,6 +249,16 @@ public:
     // Adds a frame; returns false (and skips) when the pose is invalid.
     void addFrame(Frame f) { frames.push_back(std::move(f)); }
     std::vector<Frame> frames;
+    // Face path. loader(id, F): fills F (bones, cam, gt/mask tensors of the right size, mask_cpu, mask_count) for
+    // frames[id] on demand, so a large take does not have to live on the GPU; frames[id] then only needs to exist.
+    std::function<void(int, Frame &)> loader;
+    void setCam(const CamCPU &c);                 // camera used by the next render()/step()
+    // per-bone rest triangle centroid [J*3] and size [J] for the local regularisers
+    std::vector<float> tri_c0, tri_k0;
+    double lastReg = 0;
+    // When set, the step also computes dL/dM_j ([J,12], row-major 3x4) and calls this with (frame id, gradient)
+    // after the backward pass, GPU idle. Used by the face path to learn mesh corrections.
+    std::function<void(int, const float *)> on_bone_grad;
     std::vector<int> train_ids;   // indices into frames
 
     void step(int it);            // one optimisation step on a random training frame
@@ -208,12 +283,17 @@ private:
     MTensor bones_gpu, bg_rgb, bg_zero;
     // per-step work buffers
     MTensor mp, cp, v_xy, v_conic, v_opac, v_col_rgb, v_col_aux, v_mp, v_cp, v_dc, v_rest, g_means, g_scales, g_quats;
-    MTensor v_aux_img;
+    MTensor v_aux_img, v_bones;
     std::vector<double> grad_accum;
     std::vector<int> grad_count;
+    std::vector<int32_t> max_radii;   // largest screen radius per Gaussian since the last densification
+    void resetOpacity();
     int adam_t = 0;
     uint64_t rng = 1;        // densification sampling
+    std::vector<int> epoch_order;
+    size_t epoch_pos = 0;
     uint64_t rng_frames = 1; // training-frame order, independent of densification (Codex avatar-baglama-1 #6)
+    Frame scratch;           // loader target (face path)
 };
 
 }  // namespace kgs

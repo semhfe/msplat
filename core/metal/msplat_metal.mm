@@ -1998,6 +1998,7 @@ KgsIsectStats kgs_isect_stats() {
     }
     return st;
 }
+void kgs_release(MTensor &t) { t.reset(); }
 MTensor &kgs_loss_sum() { return g_tcache.loss_sum; }
 MTensor &kgs_rgb_v_rendered() { return g_tcache.v_rendered; }
 
